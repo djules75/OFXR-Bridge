@@ -28,8 +28,11 @@ permissions:
   contents: read
 
 jobs:
-  build-and-sign:
+  build:
+    name: Build unsigned OFXR binaries
     runs-on: windows-2022
+    outputs:
+      unsigned_artifact_id: ${{ steps.upload-unsigned.outputs.artifact-id }}
     steps:
       - name: Checkout OFXR-Bridge
         uses: actions/checkout@v4
@@ -222,13 +225,19 @@ jobs:
           path: unsigned-sign-stage/
           if-no-files-found: error
 
+  sign:
+    name: Sign OFXR binaries via SignPath
+    needs: build
+    if: ${{ inputs.submit_to_signpath }}
+    runs-on: windows-2022
+    steps:
       - name: Validate SignPath configuration
-        if: ${{ inputs.submit_to_signpath }}
         shell: pwsh
         env:
           SIGNPATH_API_TOKEN_SET: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
           SIGNPATH_ORG_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
           SIGNPATH_PROJECT: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          UNSIGNED_ARTIFACT_ID: ${{ needs.build.outputs.unsigned_artifact_id }}
         run: |
           if ($env:SIGNPATH_API_TOKEN_SET -ne 'true') {
             throw 'Missing repository secret SIGNPATH_API_TOKEN.'
@@ -239,9 +248,11 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_PROJECT)) {
             throw 'Missing repository variable SIGNPATH_PROJECT_SLUG.'
           }
+          if ([string]::IsNullOrWhiteSpace($env:UNSIGNED_ARTIFACT_ID)) {
+            throw 'Missing unsigned artifact ID from build job.'
+          }
 
       - name: Submit signing request to SignPath
-        if: ${{ inputs.submit_to_signpath }}
         uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -249,13 +260,15 @@ jobs:
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
           signing-policy-slug: ${{ inputs.signing_policy_slug }}
           artifact-configuration-slug: ${{ inputs.artifact_configuration_slug }}
-          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          github-artifact-id: ${{ needs.build.outputs.unsigned_artifact_id }}
           wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
           output-artifact-directory: signed-binaries
 
       - name: Inspect signed binaries and verify Authenticode signatures
-        if: ${{ inputs.submit_to_signpath }}
         shell: pwsh
+        env:
+          SIGNING_POLICY: ${{ inputs.signing_policy_slug }}
         run: |
           $ErrorActionPreference = 'Stop'
           $signedDir = Join-Path $env:GITHUB_WORKSPACE 'signed-binaries'
@@ -276,14 +289,17 @@ jobs:
             $sig = Get-AuthenticodeSignature -LiteralPath $f.FullName
             $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             $subj = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '<none>' }
-            Write-Host ("  {0}  {1}  Status={2}  Signer={3}" -f $hash, $rel, $sig.Status, $subj)
+            $tsa = if ($sig.TimeStamperCertificate) { $sig.TimeStamperCertificate.Subject } else { '<none>' }
+            Write-Host ("  {0}  {1}  Status={2}  Signer={3}  TSA={4}" -f $hash, $rel, $sig.Status, $subj, $tsa)
             if (-not $sig.SignerCertificate) {
               throw "Binary was not signed by SignPath: $rel"
+            }
+            if ($env:SIGNING_POLICY -eq 'release-signing' -and $sig.Status -ne 'Valid') {
+              throw "Production signature failed Windows trust validation for ${rel}: $($sig.Status) ($($sig.StatusMessage))"
             }
           }
 
       - name: Upload signed binaries artifact
-        if: ${{ inputs.submit_to_signpath }}
         uses: actions/upload-artifact@v4
         with:
           name: ofxr-signed-binaries
