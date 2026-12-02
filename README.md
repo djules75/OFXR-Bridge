@@ -466,6 +466,15 @@ See the [Windows build instructions](https://github.com/tig3rmast3r/OFXR-Bridge/
 For the RIFE runtime and complete release packaging, also see
 [Building and packaging RIFE](docs/BUILDING_RIFE.md).
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Committers and Reviewers:** [@djules75](https://github.com/djules75). Upstream changes synced from [tig3rmast3r/OFXR-Bridge](https://github.com/tig3rmast3r/OFXR-Bridge) (authored by [@tig3rmast3r](https://github.com/tig3rmast3r) and [@djules75](https://github.com/djules75)) are reviewed before signing.
+- **Approvers:** [@djules75](https://github.com/djules75) manually reviews and approves every signing request.
+- **Scope:** Only first-party open-source OFXR-BRIDGE binaries built on GitHub-hosted runners are signed (`OFXRBridgeTray.exe`, `ofxr/XR_APILAYER_XRFrameBridge_diagnostic.dll`, `ofxr/OFXR_vulkan_queue_layer.dll`, `ofxr/nvngx.dll_dlssg.dll`, `ofxr/nvngx.dll_dlssnr.dll`, and when built, `ofxr_x86/XR_APILAYER_XRFrameBridge_diagnostic.dll` and `rife-vulkan/ofxr_rife_vulkan.exe`). Third-party and vendor libraries are never signed.
+- **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user (such as explicitly installing the optional RIFE runtime from the tray menu).
+
 ## License
 
 The combined standalone distribution is licensed under [GPL-3.0](https://github.com/tig3rmast3r/OFXR-Bridge/blob/main/LICENSE). Original components and third-party libraries retain their respective notices and licenses; proprietary providers have their own terms. See [attribution and third-party notices](https://github.com/tig3rmast3r/OFXR-Bridge/blob/main/licenses/ATTRIBUTION.md).

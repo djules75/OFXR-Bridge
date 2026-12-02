@@ -1,0 +1,291 @@
+name: Build and Sign OFXR (SignPath)
+
+on:
+  workflow_dispatch:
+    inputs:
+      submit_to_signpath:
+        description: 'Submit built binaries to SignPath (false = build-only dry run)'
+        type: boolean
+        default: false
+      signing_policy_slug:
+        description: 'SignPath signing policy slug'
+        type: string
+        default: 'release-signing'
+      artifact_configuration_slug:
+        description: 'SignPath artifact configuration slug'
+        type: string
+        default: 'ofxr-binaries'
+      build_x86_layer:
+        description: 'Also build the 32-bit OpenXR layer (ofxr_x86)'
+        type: boolean
+        default: true
+      build_rife_vulkan:
+        description: 'Also build the Radeon RIFE Vulkan worker (ofxr_rife_vulkan.exe)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-sign:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout OFXR-Bridge
+        uses: actions/checkout@v4
+
+      - name: Prepare pinned public SDK build inputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $deps = Join-Path $env:RUNNER_TEMP 'ofxr-deps'
+          New-Item -ItemType Directory -Force -Path $deps | Out-Null
+
+          # 1. NVIDIA DLSS SDK (310.9.1, pinned commit from docs/BUILDING.md)
+          $dlssDir = Join-Path $deps 'DLSS'
+          git init $dlssDir
+          git -C $dlssDir remote add origin https://github.com/NVIDIA/DLSS.git
+          git -C $dlssDir fetch --depth 1 origin 374959484e79a640feaba44c93ac8cfb0a03f5b5
+          git -C $dlssDir checkout --detach FETCH_HEAD
+          $ngxLib = Join-Path $dlssDir 'lib/Windows_x86_64/x64/nvsdk_ngx_d.lib'
+          $ngxSha = (Get-FileHash -LiteralPath $ngxLib -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($ngxSha -ne '4b6cecad7f1906571c94010241f650e4a5457e64fad49ddaccb82de79f6c2999') {
+            throw "Unexpected nvsdk_ngx_d.lib SHA256: $ngxSha"
+          }
+
+          # 2. AMD FidelityFX SDK v1.1.4 (source + ffx-api headers)
+          $ffxDir = Join-Path $deps 'FidelityFX'
+          git clone --depth 1 --branch v1.1.4 https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git $ffxDir
+
+          # 3. Valve OpenVR v2.5.1 (header only)
+          $openvrClone = Join-Path $env:RUNNER_TEMP 'openvr-src'
+          git clone --depth 1 --branch v2.5.1 https://github.com/ValveSoftware/openvr.git $openvrClone
+          $openvrInc = Join-Path $deps 'OpenVR/include'
+          New-Item -ItemType Directory -Force -Path $openvrInc | Out-Null
+          Copy-Item -LiteralPath (Join-Path $openvrClone 'headers/openvr.h') -Destination (Join-Path $openvrInc 'openvr.h')
+
+          # 4. NVIDIA Streamline v2.11.1 (interface headers only)
+          $slClone = Join-Path $env:RUNNER_TEMP 'streamline-src'
+          git clone --depth 1 --branch v2.11.1 https://github.com/NVIDIA-RTX/Streamline.git $slClone
+          $slDir = Join-Path $deps 'Streamline'
+          New-Item -ItemType Directory -Force -Path $slDir | Out-Null
+          Copy-Item -Path (Join-Path $slClone 'include/sl*.h') -Destination $slDir
+
+          # 5. Stub paths for third-party runtime DLLs checked by CMake POST_BUILD.
+          #    These files are NEVER linked into OFXR binaries and NEVER staged for SignPath.
+          New-Item -ItemType Directory -Force -Path (Join-Path $deps 'runtime/fsr-optiscaler') | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $deps 'runtime/afw-beta6') | Out-Null
+          Set-Content -Path (Join-Path $deps 'runtime/fsr-optiscaler/ofxr_amd_fidelityfx_framegeneration_dx12.dll') -Value '' -NoNewline
+          Set-Content -Path (Join-Path $deps 'runtime/afw-beta6/PDAFWPlugin.dll') -Value '' -NoNewline
+
+          "OFXR_DEPS_ROOT=$deps" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build isolated AMD FidelityFX v1.1.4 static libraries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repoRoot = ($env:GITHUB_WORKSPACE -replace '\\', '/')
+          $ffxSdk = Join-Path $env:OFXR_DEPS_ROOT 'FidelityFX/sdk'
+          $ffxBuild = Join-Path $env:RUNNER_TEMP 'build-ffx'
+
+          cmake -S $ffxSdk -B $ffxBuild `
+            -G "Visual Studio 17 2022" -A x64 `
+            -DFFX_API_BACKEND=DX12_X64 `
+            -DFFX_API_DX12=ON `
+            -DFFX_OF=ON `
+            -DFFX_AUTO_COMPILE_SHADERS=1 `
+            "-DCMAKE_PROJECT_FidelityFX-SDK_DX12_x64_INCLUDE=$repoRoot/ffx_private_build.cmake"
+          if ($LASTEXITCODE -ne 0) { throw "FidelityFX configure failed ($LASTEXITCODE)" }
+
+          cmake --build $ffxBuild --config Release --target ffx_opticalflow_x64 ffx_backend_dx12_x64 --parallel
+          if ($LASTEXITCODE -ne 0) { throw "FidelityFX build failed ($LASTEXITCODE)" }
+
+          foreach ($lib in @('ofxr_ffx_opticalflow_x64.lib', 'ofxr_ffx_backend_dx12_x64.lib')) {
+            $p = Join-Path $ffxSdk "bin/ffx_sdk/$lib"
+            if (-not (Test-Path -LiteralPath $p)) { throw "Expected FidelityFX library missing: $p" }
+            Write-Host "Built: $p ($((Get-Item -LiteralPath $p).Length) bytes)"
+          }
+
+      - name: Locate Windows SDK fxc.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fxc = Get-ChildItem -Path 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe' -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $fxc) {
+            throw 'Could not find fxc.exe in Windows Kits 10'
+          }
+          $fxcPath = $fxc.FullName -replace '\\', '/'
+          Write-Host "Using fxc.exe: $fxcPath"
+          "XRFG_FXC_EXECUTABLE=$fxcPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build 32-bit OpenXR layer (optional)
+        if: ${{ inputs.build_x86_layer }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $buildX86 = Join-Path $env:RUNNER_TEMP 'build-ofxr-x86'
+          cmake -S $env:GITHUB_WORKSPACE -B $buildX86 `
+            -G "Visual Studio 17 2022" -A Win32 `
+            "-DXRFG_DEPENDENCY_ROOT=$env:OFXR_DEPS_ROOT" `
+            "-DXRFG_FXC_EXECUTABLE=$env:XRFG_FXC_EXECUTABLE" `
+            -DXRFG_BUILD_TESTS=OFF `
+            -DXRFG_BUILD_STANDALONE=OFF
+          if ($LASTEXITCODE -ne 0) { throw "x86 configure failed ($LASTEXITCODE)" }
+
+          cmake --build $buildX86 --config Release --target XR_APILAYER_XRFrameBridge_diagnostic --parallel
+          if ($LASTEXITCODE -ne 0) { throw "x86 build failed ($LASTEXITCODE)" }
+
+      - name: Build 64-bit OFXR Release binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $buildX64 = Join-Path $env:RUNNER_TEMP 'build-ofxr'
+          cmake -S $env:GITHUB_WORKSPACE -B $buildX64 `
+            -G "Visual Studio 17 2022" -A x64 `
+            "-DXRFG_DEPENDENCY_ROOT=$env:OFXR_DEPS_ROOT" `
+            "-DXRFG_FXC_EXECUTABLE=$env:XRFG_FXC_EXECUTABLE" `
+            -DXRFG_BUILD_TESTS=OFF `
+            -DXRFG_BUILD_STANDALONE=ON
+          if ($LASTEXITCODE -ne 0) { throw "x64 configure failed ($LASTEXITCODE)" }
+
+          cmake --build $buildX64 --config Release --parallel --target `
+            OFXRBridgeTray `
+            XR_APILAYER_XRFrameBridge_diagnostic `
+            OFXR_vulkan_queue_layer `
+            xrfg_dlssg_forwarder `
+            xrfg_neural_forwarder
+          if ($LASTEXITCODE -ne 0) { throw "x64 build failed ($LASTEXITCODE)" }
+
+      - name: Build Radeon RIFE Vulkan worker (optional)
+        if: ${{ inputs.build_rife_vulkan }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vulkanDeps = Join-Path $env:RUNNER_TEMP 'rife-vulkan-deps'
+          $vulkanBuild = Join-Path $env:RUNNER_TEMP 'build-rife-vulkan'
+          python tools/prepare_rife_vulkan_deps.py --deps $vulkanDeps
+          if ($LASTEXITCODE -ne 0) { throw "prepare_rife_vulkan_deps.py failed ($LASTEXITCODE)" }
+
+          cmake -S native/rife_vulkan -B $vulkanBuild `
+            -G "Visual Studio 17 2022" -A x64 `
+            "-DOFXR_VULKAN_DEPS=$vulkanDeps"
+          if ($LASTEXITCODE -ne 0) { throw "rife_vulkan configure failed ($LASTEXITCODE)" }
+
+          cmake --build $vulkanBuild --config Release --target ofxr_rife_vulkan --parallel
+          if ($LASTEXITCODE -ne 0) { throw "rife_vulkan build failed ($LASTEXITCODE)" }
+
+      - name: Stage first-party unsigned OFXR binaries for SignPath
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $buildX64 = Join-Path $env:RUNNER_TEMP 'build-ofxr/Release'
+          $stage = Join-Path $env:GITHUB_WORKSPACE 'unsigned-sign-stage'
+          if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+
+          $toStage = [ordered]@{
+            'OFXRBridgeTray.exe'                            = Join-Path $buildX64 'OFXRBridgeTray.exe'
+            'ofxr/XR_APILAYER_XRFrameBridge_diagnostic.dll' = Join-Path $buildX64 'ofxr/XR_APILAYER_XRFrameBridge_diagnostic.dll'
+            'ofxr/OFXR_vulkan_queue_layer.dll'              = Join-Path $buildX64 'ofxr/OFXR_vulkan_queue_layer.dll'
+            'ofxr/nvngx.dll_dlssg.dll'                      = Join-Path $buildX64 'ofxr/nvngx.dll_dlssg.dll'
+            'ofxr/nvngx.dll_dlssnr.dll'                     = Join-Path $buildX64 'ofxr/nvngx.dll_dlssnr.dll'
+          }
+
+          $x86Dll = Join-Path $env:RUNNER_TEMP 'build-ofxr-x86/Release/XR_APILAYER_XRFrameBridge_diagnostic.dll'
+          if (Test-Path -LiteralPath $x86Dll) {
+            $toStage['ofxr_x86/XR_APILAYER_XRFrameBridge_diagnostic.dll'] = $x86Dll
+          }
+
+          $rifeExe = Join-Path $env:RUNNER_TEMP 'build-rife-vulkan/Release/ofxr_rife_vulkan.exe'
+          if (Test-Path -LiteralPath $rifeExe) {
+            $toStage['rife-vulkan/ofxr_rife_vulkan.exe'] = $rifeExe
+          }
+
+          Write-Host 'Staging strictly first-party OFXR binaries (no third-party DLLs):'
+          foreach ($rel in $toStage.Keys) {
+            $src = $toStage[$rel]
+            if (-not (Test-Path -LiteralPath $src)) { throw "Missing built binary: $src" }
+            $dst = Join-Path $stage $rel
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
+            Copy-Item -LiteralPath $src -Destination $dst
+            $hash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+            $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($dst)
+            Write-Host ("  {0}  {1}  (FileVersion={2})" -f $hash, $rel, $vi.FileVersion)
+          }
+
+      - name: Upload unsigned artifact for SignPath
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: ofxr-unsigned-binaries
+          path: unsigned-sign-stage/
+          if-no-files-found: error
+
+      - name: Validate SignPath configuration
+        if: ${{ inputs.submit_to_signpath }}
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN_SET: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+          SIGNPATH_ORG_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+        run: |
+          if ($env:SIGNPATH_API_TOKEN_SET -ne 'true') {
+            throw 'Missing repository secret SIGNPATH_API_TOKEN.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_ORG_ID)) {
+            throw 'Missing repository variable SIGNPATH_ORGANIZATION_ID.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_PROJECT)) {
+            throw 'Missing repository variable SIGNPATH_PROJECT_SLUG.'
+          }
+
+      - name: Submit signing request to SignPath
+        if: ${{ inputs.submit_to_signpath }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ inputs.signing_policy_slug }}
+          artifact-configuration-slug: ${{ inputs.artifact_configuration_slug }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-binaries
+
+      - name: Inspect signed binaries and verify Authenticode signatures
+        if: ${{ inputs.submit_to_signpath }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signedDir = Join-Path $env:GITHUB_WORKSPACE 'signed-binaries'
+          $inspectRoot = $signedDir
+          $zips = @(Get-ChildItem -LiteralPath $signedDir -Filter '*.zip' -File)
+          if ($zips.Count -eq 1) {
+            $inspectRoot = Join-Path $env:GITHUB_WORKSPACE 'signed-binaries-unpacked'
+            Expand-Archive -LiteralPath $zips[0].FullName -DestinationPath $inspectRoot -Force
+          }
+
+          $files = @(Get-ChildItem -LiteralPath $inspectRoot -Recurse -File -Include *.exe,*.dll | Sort-Object FullName)
+          if ($files.Count -eq 0) {
+            throw "No signed PE files found under $inspectRoot"
+          }
+
+          foreach ($f in $files) {
+            $rel = $f.FullName.Substring($inspectRoot.Length + 1).Replace('\', '/')
+            $sig = Get-AuthenticodeSignature -LiteralPath $f.FullName
+            $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $subj = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '<none>' }
+            Write-Host ("  {0}  {1}  Status={2}  Signer={3}" -f $hash, $rel, $sig.Status, $subj)
+            if (-not $sig.SignerCertificate) {
+              throw "Binary was not signed by SignPath: $rel"
+            }
+          }
+
+      - name: Upload signed binaries artifact
+        if: ${{ inputs.submit_to_signpath }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ofxr-signed-binaries
+          path: signed-binaries/
+          if-no-files-found: error
