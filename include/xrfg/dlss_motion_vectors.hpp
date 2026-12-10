@@ -285,6 +285,10 @@ struct DlssMotionVectorFrame {
     std::array<float, 4> foveated_inset_output_rect{};
     std::array<float, 2> foveated_inset_previous_origin{};
     std::array<float, 2> foveated_inset_previous_extent{};
+    // True when no full-eye periphery DLSS stream exists (e.g. Quad-View DFR
+    // that runs DLSS only on the fovea pass): Hybrid uses foveated_inset inside
+    // foveated_inset_output_rect and pure optical flow outside it.
+    bool foveated_inset_only{};
 };
 
 // The vector and depth rectangles a consumer maps the guide's output onto:
@@ -381,6 +385,14 @@ struct DlssMotionVectorSet {
     // Two-slice XR guide sets use logical eye order until the submitted views
     // establish which physical array slice holds each eye.
     bool array_guides_in_eye_order{};
+    // Set when resolved from two fixed-foveated DLSS streams sharing a
+    // double-wide (2 * W_eye x H_eye) packed motion buffer (e.g. PureDark
+    // FixedFoveatedUpscaling in Skyrim VR / Fallout 4 VR).
+    bool foveated_packed_match{};
+    // True only when eye identity was proven directly by GPU resource identity,
+    // distinct SBS input offsets, or camera geometry (never by pixel-voting
+    // eye_orders heuristics, which can misfire during fades/loading screens).
+    bool eye_identity_exact{};
     // Validated UEVR whole-colour extent. Keep the native grids intact for
     // any N1 composition; apply the XR crop only at consumer placement.
     std::array<std::uint32_t,2> uevr_aer_image_extent{};
@@ -399,6 +411,9 @@ enum class DlssMotionVectorStatus : std::uint32_t {
     multi_frame_unsupported,
     native_evaluate_failed,
     native_resizing,
+    // Each eye's guides refresh every other frame (UEVR Alternate Framewarp);
+    // game vectors are deliberately unused and optical flow runs every pair.
+    half_rate_guides,
 };
 
 struct DlssMotionVectorStatistics {
@@ -538,7 +553,8 @@ std::array<std::shared_ptr<const DlssMotionVectorSet>, kDlssMotionVectorEyeCount
 resolve_view_placed_dlss_guides(
     ID3D12CommandQueue* consumer_queue,
     const std::array<DlssEyeView, kDlssMotionVectorEyeCount>& eyes,
-    const std::array<std::uint64_t, kDlssMotionVectorEyeCount>& released_at) noexcept;
+    const std::array<std::uint64_t, kDlssMotionVectorEyeCount>& released_at,
+    bool allow_inset_only = false) noexcept;
 // Both eyes' guides from two recent streams whose outputs are each eye's
 // view enlarged: smaller than the view, of its shape to within 1%, at most
 // three times smaller (0.2's V537). Cheeky Foveated DLSS's foveated
@@ -566,6 +582,13 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
 // even-serial closing rule. Selection does not depend on OFXR activation.
 std::shared_ptr<const DlssMotionVectorSet> resolve_luke_alternating_guides(
     ID3D12CommandQueue* consumer_queue) noexcept;
+// Best-effort submitted guide lookup for Post-Tonemap Neural Rendering.
+// Unlike resolve_luke_alternating_guides, tolerates an unsubmitted in-flight
+// latest publication (falling back to previous/previous2/origin history) and
+// multiple active NGX streams, without mutating FG guide statistics.
+std::shared_ptr<const DlssMotionVectorFrame> resolve_latest_submitted_dlss_guide(
+    ID3D12CommandQueue* consumer_queue,
+    ID3D12Device* canonical_consumer_device = nullptr) noexcept;
 // Resolves only the token recovered from Luke's actual source color, using the
 // immutable retained guide's full publication/stream/epoch metadata.
 // The returned frame pins its exact N-1 opposite-eye guide and, when retained,

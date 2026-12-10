@@ -1,4 +1,5 @@
 #include "xrfg/composition_panels.hpp"
+#include "xrfg/auto_multiplier.hpp"
 #include "xrfg/hud_geometry_trace.hpp"
 #include "xrfg/gpu_usage.hpp"
 #include "xrfg/gpu_route_support.hpp"
@@ -38,6 +39,7 @@
 #include "xrfg/independent_pacing.hpp"
 #include "xrfg/dlssg_profile.hpp"
 #include "xrfg/fsr_cadence_probe.hpp"
+#include "xrfg/registry_teardown.hpp"
 #include "xrfg/luke_render_identity.hpp"
 #include "xrfg/eye_frame_metadata.h"
 #include "xrfg/eye_guide_binding.hpp"
@@ -53,6 +55,7 @@
 #include "xrfg/luke_origin_continuity.hpp"
 #include "xrfg/luke_native_motion.hpp"
 #include "xrfg/luke_world_scale.hpp"
+#include "xrfg/foveated_math.hpp"
 #include "xrfg/embedded_control.hpp"
 #include "xrfg/ngx_guide_capture.hpp"
 #include "xrfg/native_ingress.hpp"
@@ -80,6 +83,7 @@
 #include "xrfg/third_party/uevr_api.h"
 #include "xrfg/osr_full_warp.hpp"
 #include "xrfg/uevr_afr_osr.hpp"
+#include "xrfg/reframework_afr_osr.hpp"
 #include "xrfg/uevr_aer_guide_geometry.hpp"
 #include "xrfg/uevr_osr.hpp"
 
@@ -178,7 +182,7 @@ template <typename Handle>
                 &module)) {
             return {};
         }
-        std::array<wchar_t, 32768> path{};
+        std::vector<wchar_t> path(32768);
         const DWORD length = GetModuleFileNameW(
             module, path.data(), static_cast<DWORD>(path.size()));
         if (length == 0 || length >= path.size()) {
@@ -797,6 +801,9 @@ struct CompositionImageSlot;
 struct UevrAfrOsrState;
 std::shared_ptr<UevrAfrOsrState> make_uevr_afr_osr_state() noexcept;
 bool uevr_stock_bootstrap_ready() noexcept;
+struct ReFrameworkAfrOsrState;
+bool reframework_runtime_present() noexcept;
+std::shared_ptr<ReFrameworkAfrOsrState> make_ref_afr_osr_state() noexcept;
 struct AerNativeGuideCache;
 
 struct IndependentSynthesisWork;
@@ -826,6 +833,10 @@ struct SessionState {
     // session creation when UEVR is loaded, never replaced.
     std::shared_ptr<UevrAfrOsrState> uevr_afr;
     std::atomic_bool uevr_osr_active{};
+    // OSR for stock praydog/REFramework's Use AFR (reframework_afr_osr.inc);
+    // set at session creation when REFramework is present and UEVR/Luke are not.
+    std::shared_ptr<ReFrameworkAfrOsrState> ref_afr;
+    std::atomic_bool ref_osr_active{};
     bool steamvr_separate_queue{true}; // immutable session preference, tray-only
     bool afw_only{}; // immutable session transport; does not disable Neural Rendering
 #if defined(_WIN64)
@@ -847,6 +858,8 @@ struct SessionState {
     std::uint64_t app_release_counter{};
     std::uint64_t reacquire_counter{};
     std::uint64_t app_end_frame_release_value{};
+    std::atomic<std::uint32_t> submitted_eye_width{};
+    std::atomic<std::uint32_t> submitted_eye_height{};
 
     struct VulkanBridge { xrfg::VulkanSessionBinding binding{}; };
     std::unique_ptr<VulkanBridge> vulkan_bridge;
@@ -875,6 +888,16 @@ struct SessionState {
     };
     std::unique_ptr<D3D11Bridge> d3d11_bridge;
     std::atomic<bool> has_private_depth_swapchain{false};
+    struct XrDepthBinding {
+        XrSwapchain depth_swapchain{XR_NULL_HANDLE};
+        std::uint32_t x{};
+        std::uint32_t y{};
+        std::uint32_t width{};
+        std::uint32_t height{};
+        bool depth_inverted{};
+    };
+    std::mutex xr_depth_bindings_mutex;
+    std::unordered_map<XrSwapchain, XrDepthBinding> xr_depth_bindings;
     explicit SessionState(std::shared_ptr<Dispatch> next_dispatch)
         : dispatch(std::move(next_dispatch)), manual_control(current_layer_directory()),
           fsr_cadence(current_layer_directory()) {}
@@ -889,6 +912,8 @@ struct SessionState {
         if (optical_reserve_timer) CloseHandle(optical_reserve_timer);
         if(source_admission_timer)CloseHandle(source_admission_timer);
         if(source_admission_event)CloseHandle(source_admission_event);
+        if(smooth_cpu_pace_timer)CloseHandle(smooth_cpu_pace_timer);
+        if(smooth_cpu_pace_event)CloseHandle(smooth_cpu_pace_event);
     }
 
     SessionState(const SessionState&) = delete;
@@ -1195,8 +1220,24 @@ struct SessionState {
     bool independent_completion_busy{};
     bool independent_submission_finished{true};
     bool independent_pacing{}; // session startup latch
+    std::atomic_uint application_thread_model{0}; // 0 unknown, 1 single-threaded, 2 multi-threaded
+    std::atomic_int independent_pacing_priority{0}; // 0 Low Latency, 1 Smooth CPU
+    std::atomic<std::int64_t> independent_source_cushion{0};
+    std::mutex independent_source_pacing_mutex;
     xrfg::IndependentSourceClock independent_source_clock;
     xrfg::IndependentSourcePhase independent_source_phase;
+    std::mutex auto_multiplier_mutex;
+    xrfg::AutoMultiplierController auto_multiplier;
+    std::atomic_bool auto_multiplier_active{false};
+    std::atomic_uint auto_multiplier_current{2};
+    std::atomic<std::int64_t> auto_frame_pacing_wait_ns{0};
+    std::int64_t auto_last_end_ns{0};
+    std::int64_t auto_last_diag_ns{0};
+    // Bits 0..31 = synth_us, bits 32..39 = multiplier (2..4), bit 40 = tail_only (streamed post-S1).
+    std::atomic<std::uint64_t> auto_last_synth_packed{0};
+    bool auto_multiplier_requested{};
+    bool auto_allow_1x_requested{};
+    int auto_max_multiplier_requested{4};
     xrfg::IndependentBatchDeadlines independent_batch_deadlines; // presenter_mutex
     std::atomic_uint independent_streamed_first{};
     std::deque<std::shared_ptr<SynthesisJob>> independent_sources;
@@ -1295,26 +1336,34 @@ struct SessionState {
     HANDLE presenter_pace_timer{};
     // Separate from the consumer timer: application WaitFrame may overlap output pacing.
     // All creation/signalling is protected by presenter_mutex; adaptive_wait_mutex
-    // serializes the sole waiter. Session teardown joins workers before destruction.
+    // serializes the WaitFrame waiter, and smooth_cpu_pace_mutex serializes the
+    // Smooth CPU EndFrame waiter on its own dedicated timer/event handles so a live
+    // priority transition never has two threads contending on one auto-reset timer.
+    // Session teardown joins workers before destruction.
     HANDLE source_admission_timer{}, source_admission_event{};
+    std::mutex smooth_cpu_pace_mutex;
+    HANDLE smooth_cpu_pace_timer{}, smooth_cpu_pace_event{};
     void wake_source_admission_locked() noexcept {
         if(source_admission_event) SetEvent(source_admission_event);
+        if(smooth_cpu_pace_event) SetEvent(smooth_cpu_pace_event);
     }
-    void wait_source_admission_until_locked(std::unique_lock<std::mutex>& lock,std::int64_t due) {
-        if(!source_admission_event)
-            source_admission_event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
-        if(!source_admission_timer)
-            source_admission_timer=CreateWaitableTimerExW(nullptr,nullptr,
+    void wait_source_admission_until_locked(std::unique_lock<std::mutex>& lock,std::int64_t due,bool render_thread=false) {
+        HANDLE& event=render_thread?smooth_cpu_pace_event:source_admission_event;
+        HANDLE& timer=render_thread?smooth_cpu_pace_timer:source_admission_timer;
+        if(!event)
+            event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        if(!timer)
+            timer=CreateWaitableTimerExW(nullptr,nullptr,
                 CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
         LARGE_INTEGER relative{};
         relative.QuadPart=-std::max<LONGLONG>(1,(due-xrfg::NativeBatchAdmission::now()+99)/100);
-        if(source_admission_event && source_admission_timer &&
-           SetWaitableTimer(source_admission_timer,&relative,0,nullptr,nullptr,FALSE)) {
-            HANDLE handles[]{source_admission_event,source_admission_timer};
+        if(event && timer &&
+           SetWaitableTimer(timer,&relative,0,nullptr,nullptr,FALSE)) {
+            HANDLE handles[]{event,timer};
             lock.unlock();
             const auto waited=WaitForMultipleObjects(2,handles,FALSE,INFINITE);
             lock.lock();
-            CancelWaitableTimer(source_admission_timer);
+            CancelWaitableTimer(timer);
             if(waited==WAIT_FAILED)
                 presenter_condition.wait_for(lock,std::chrono::nanoseconds(std::max<std::int64_t>(1,due-xrfg::NativeBatchAdmission::now())));
         } else {
@@ -1352,6 +1401,7 @@ struct SessionState {
     std::uint64_t presenter_frame_serial{};
     std::uint64_t application_served_serial{};
     bool presenter_stop_requested{};
+    bool presenter_demoting{};
     bool presenter_active{};
     XrSession handle{XR_NULL_HANDLE};
 };
@@ -1396,24 +1446,37 @@ void IndependentSourceCredit::begun() const noexcept {
 
 // R20/R21 promise fixes, gated by the owner's existing live camera checkbox.
 // OFF has no history work; each toggle/configuration epoch discards stale feedback.
-bool all_image_effects_off() {
+bool session_afr_osr_active(const SessionState& state) noexcept {
+    return state.uevr_osr_active.load(std::memory_order_acquire) ||
+           state.ref_osr_active.load(std::memory_order_acquire);
+}
+
+bool all_image_effects_off(const SessionState& state) {
+    const bool afw_active = state.luke_afw_enabled &&
+        xrfg::embedded::afw_snapshot().desired.mode!=0;
+    const bool uevr_osr = session_afr_osr_active(state);
     return !xrfg::embedded::snapshot().desired.enabled &&
-        xrfg::embedded::afw_snapshot().desired.mode==0 &&
+        !afw_active &&
+        !uevr_osr &&
         !xrfg::autonomous::snapshot().desired.nr_enabled;
 }
 
 bool private_clean_presentation(const SessionState& state) {
     // Independent reconstruction keeps its image-processing policy. Resource
     // recovery changes only the generator's internal transport, never controls.
+    const bool afw_active = state.luke_afw_enabled &&
+        xrfg::embedded::afw_snapshot().desired.mode!=0;
+    const bool uevr_osr = session_afr_osr_active(state);
     const bool recovery=!state.independent_pacing && state.pressure_resources_active.load(std::memory_order_acquire) &&
-        xrfg::embedded::afw_snapshot().desired.mode==0 &&
+        !afw_active &&
+        !uevr_osr &&
         !xrfg::autonomous::snapshot().desired.nr_enabled;
-    return recovery || (all_image_effects_off() && !state.menu_enabled);
+    return recovery || (all_image_effects_off(state) && !state.menu_enabled);
 }
 
 bool blackbar_gate(SessionState& state) {
     auto& t=state.blackbar_timing;
-    const bool enabled=xrfg::autonomous::r19_camera_enabled.load(std::memory_order_acquire) && !all_image_effects_off();
+    const bool enabled=xrfg::autonomous::r19_camera_enabled.load(std::memory_order_acquire) && !all_image_effects_off(state);
     if (!enabled && !t.enabled.load(std::memory_order_acquire)) return false;
     std::scoped_lock lock(t.mutex);
     const auto configuration=state.djules_configuration_epoch.load();
@@ -1825,6 +1888,11 @@ private:
          state.hybrid_requested && state.graphics_binding == SessionGraphicsBinding::d3d12 &&
          state.dlss_motion_vectors && !state.luke_afw_enabled);
 }
+[[nodiscard]] bool hybrid_foveated_inset_only_allowed(const SessionState& state) noexcept {
+    return state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::ofxr &&
+        state.hybrid_requested && !strict_fsr_release_guides(state) &&
+        !state.luke_afw_enabled && state.graphics_binding == SessionGraphicsBinding::d3d12;
+}
 [[nodiscard]] bool release_bound_projection_guides(const SessionState& state) noexcept {
     return strict_fsr_release_guides(state) || xrfg::use_release_bound_game_guides(
         state.frame_generation_mode, state.dlss_motion_vectors, state.luke_afw_enabled);
@@ -1900,11 +1968,21 @@ private:
         }
     }
     if(requested.ofr) requested.rife_multiplier=2;
+    if(!state.independent_pacing || state.afw_only || state.luke_afw_enabled ||
+        session_afr_osr_active(state) || requested.ofr || requested.rife_model>=0) {
+        requested.auto_multiplier=false;
+    } else if(requested.auto_multiplier) {
+        requested.auto_max_multiplier = requested.frame_generation == 1 ? 2 : std::clamp(requested.auto_max_multiplier, 2, 4);
+        if(requested.frame_generation == 1) requested.auto_allow_1x = true;
+        requested.rife_multiplier = requested.auto_max_multiplier;
+    }
 #if !defined(_WIN64)
     // 0.2 V576: the 32-bit layer has NVIDIA optical flow alone - FidelityFX,
     // NGX (DLSS-G), FSR's provider and RIFE are x64 only - and 32-bit games
     // publish no DLSS guides. FidelityFX's choice runs on NVIDIA 0.3.0.
-    if (requested.backend == 0) requested.backend = 2;
+    if (state.independent_pacing) requested.backend = 1;
+    else if (requested.backend == 0) requested.backend = 2;
+    requested.ofr = false;
     requested.frame_generation = 0;
     requested.hybrid = false;
     requested.motion_vectors = 0;
@@ -2126,8 +2204,14 @@ unsigned rife_benchmark_max_multiplier(const SessionState& state) noexcept {
     return 2;
 }
 unsigned rife_frames(const SessionState& state) noexcept {
-    return ordered_multiframe(state) && rife_multiframe_capable(state)
-        ? static_cast<unsigned>(std::clamp(state.nvidia_options.rife_multiplier,2,4)):2U;
+    if (!ordered_multiframe(state) || !rife_multiframe_capable(state)) return 2U;
+    unsigned factor = static_cast<unsigned>(std::clamp(state.nvidia_options.rife_multiplier, 2, 4));
+    if (state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::native_dlss) {
+        const unsigned max_factor = state.native_dlss_generated_frames
+            ? std::min(state.native_dlss_generated_frames + 1U, 4U) : 2U;
+        factor = std::min(factor, max_factor);
+    }
+    return factor;
 }
 // RIFE owns its temporal history independently of the output descriptor.
 // Publish completed B without waiting for the next application source. This
@@ -2209,7 +2293,7 @@ unsigned rife_frames(const SessionState& state) noexcept {
         !reduced_native_outputs(state);
     const bool independent_optical_bank=state.independent_pacing && state.private_runtime &&
         state.graphics_binding==SessionGraphicsBinding::d3d12 && !state.luke_afw_enabled &&
-        !state.d3d11_bridge && !state.vulkan_bridge && !state.nvidia_options.ofr &&
+        !state.vulkan_bridge && !state.nvidia_options.ofr &&
         state.nvidia_options.rife_model<0 && !reduced_native_outputs(state) &&
         independent_optical_second_bank_fits(state,info);
     return (panel || native_rife_bank || independent_optical_bank || native_optical_batch_overlap(state)) && ordered_multiframe(state) && rife_frames(state)>2
@@ -2229,6 +2313,15 @@ unsigned rife_frames(const SessionState& state) noexcept {
     return !state.independent_pacing && state.private_runtime && state.dispatch->steamvr_runtime &&
         state.graphics_binding==SessionGraphicsBinding::d3d12 &&
         !state.d3d11_bridge && !state.vulkan_bridge && !state.luke_afw_enabled;
+}
+
+// Healthy GPU stalls (>1s game/UE5 streaming or shader hitches) must wait out
+// the exact pending fence instead of permanently failing the session, without
+// arming legacy resource_recovery on Independent pacing.
+[[nodiscard]] bool late_fence_wait_recovery_enabled(const SessionState& state) noexcept {
+    return state.d3d12_device != nullptr &&
+        (private_completion_recovery_enabled(state) ||
+         (state.independent_pacing && state.private_runtime != nullptr));
 }
 
 void observe_private_completion(SessionState& state,std::uint64_t us,bool paired) noexcept {
@@ -2281,6 +2374,163 @@ void observe_optical_memory_pressure(SessionState& state,std::uint64_t usage,std
 unsigned native_frame_multiplier(const SessionState& state) noexcept {
     return rife_frames(state)>2?rife_frames(state):djules_triple_active(state)?3U:2U;
 }
+[[nodiscard]] bool auto_multiplier_session_eligible(const SessionState& state) noexcept {
+    return state.independent_pacing && state.private_runtime && state.menu_enabled &&
+        !state.afw_only && !state.luke_afw_enabled &&
+        !session_afr_osr_active(state) &&
+        !state.nvidia_options.ofr && state.nvidia_options.rife_model < 0 &&
+        !state.djules_route && state.auto_multiplier_requested;
+}
+[[nodiscard]] unsigned auto_multiplier_ceiling(const SessionState& state) noexcept {
+    const unsigned capacity = native_frame_multiplier(state);
+    unsigned cap = state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::fsr3
+        ? 2U : std::clamp(static_cast<unsigned>(state.auto_max_multiplier_requested), 2U, 4U);
+    if (state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::native_dlss &&
+        state.native_dlss_generated_frames > 0) {
+        cap = std::min(cap, std::clamp(state.native_dlss_generated_frames + 1U, 2U, 4U));
+    }
+    return std::clamp(cap, 2U, std::max(2U, capacity));
+}
+void configure_auto_multiplier(SessionState& state) noexcept {
+    const bool active = auto_multiplier_session_eligible(state);
+    const unsigned min_m = (state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::fsr3 ||
+        state.auto_allow_1x_requested) ? 1U : 2U;
+    const unsigned max_m = std::max(min_m, auto_multiplier_ceiling(state));
+    unsigned current = native_frame_multiplier(state);
+    {
+        std::scoped_lock lock(state.auto_multiplier_mutex);
+        xrfg::AutoMultiplierConfig cfg{};
+        cfg.enabled = active;
+        cfg.min_multiplier = min_m;
+        cfg.max_multiplier = max_m;
+        state.auto_multiplier.configure(cfg);
+        if (active) current = state.auto_multiplier.current();
+    }
+    state.auto_multiplier_active.store(active, std::memory_order_release);
+    state.auto_multiplier_current.store(std::clamp(current, 1U, 4U), std::memory_order_release);
+    state.auto_last_synth_packed.store(0, std::memory_order_relaxed);
+    state.auto_last_diag_ns = 0;
+    if (!active) {
+        state.auto_frame_pacing_wait_ns.store(0, std::memory_order_relaxed);
+    }
+}
+[[nodiscard]] unsigned active_frame_multiplier(const SessionState& state) noexcept {
+    if (state.auto_multiplier_active.load(std::memory_order_acquire))
+        return std::clamp(state.auto_multiplier_current.load(std::memory_order_acquire), 1U, 4U);
+    return native_frame_multiplier(state);
+}
+void observe_auto_multiplier(SessionState& state) noexcept {
+    if (!state.independent_pacing) return;
+    const bool eligible = auto_multiplier_session_eligible(state);
+    const bool was_active = state.auto_multiplier_active.load(std::memory_order_acquire);
+    if (!eligible) {
+        if (was_active) configure_auto_multiplier(state);
+        state.auto_last_end_ns = 0;
+        return;
+    }
+    if (!was_active) {
+        configure_auto_multiplier(state);
+    } else {
+        // Keep bounds synced if DLSS-G capability was probed or downgraded late.
+        const unsigned min_m = (state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::fsr3 ||
+            state.auto_allow_1x_requested) ? 1U : 2U;
+        const unsigned max_m = std::max(min_m, auto_multiplier_ceiling(state));
+        std::scoped_lock lock(state.auto_multiplier_mutex);
+        if (state.auto_multiplier.min_multiplier() != min_m || state.auto_multiplier.max_multiplier() != max_m) {
+            xrfg::AutoMultiplierConfig cfg{};
+            cfg.enabled = true;
+            cfg.min_multiplier = min_m;
+            cfg.max_multiplier = max_m;
+            state.auto_multiplier.configure(cfg);
+            state.auto_multiplier_current.store(state.auto_multiplier.current(), std::memory_order_release);
+        }
+    }
+    const auto now_ns = xrfg::interface_clock_ns();
+    const auto frame_interval_ns = state.auto_last_end_ns > 0 && now_ns > state.auto_last_end_ns
+        ? (now_ns - state.auto_last_end_ns) : 0LL;
+    state.auto_last_end_ns = now_ns;
+    const auto ofxr_wait_ns = state.auto_frame_pacing_wait_ns.exchange(0, std::memory_order_relaxed);
+    const auto load = state.private_runtime->independent_load();
+    const auto physical = load.period >= 2'000'000 && load.period <= 50'000'000
+        ? load.period
+        : std::clamp<std::int64_t>(state.history_capture_wait_period.load(std::memory_order_relaxed), 2'000'000, 50'000'000);
+    xrfg::GpuUsageStatus gpu{};
+    if (state.d3d12_device) {
+        gpu = state.gpu_usage.request(state.d3d12_device->GetAdapterLuid(), true);
+        if (gpu.valid) xrfg::autonomous::report_gpu_usage(gpu);
+    }
+    const unsigned cur_mult = state.auto_multiplier_current.load(std::memory_order_acquire);
+    const auto synth_packed = state.auto_last_synth_packed.load(std::memory_order_relaxed);
+    const auto synth_mult = static_cast<unsigned>((synth_packed >> 32) & 0xFFULL);
+    const bool synth_tail_only = ((synth_packed >> 40) & 1ULL) != 0;
+    const auto synth_us = (synth_mult == cur_mult) ? static_cast<std::uint32_t>(synth_packed & 0xFFFFFFFFULL) : 0U;
+    xrfg::AutoMultiplierSample sample{};
+    sample.now_ns = now_ns;
+    sample.physical_period_ns = physical;
+    sample.frame_interval_ns = frame_interval_ns;
+    sample.ofxr_wait_ns = ofxr_wait_ns;
+    sample.delivered = load.delivered;
+    sample.expired = load.expired;
+    sample.starved = load.starved;
+    sample.idle = load.idle;
+    sample.gpu_util_percent = gpu.percent;
+    sample.gpu_util_valid = gpu.valid;
+    sample.synth_gpu_ms = static_cast<float>(synth_us) * 1e-3F;
+    sample.synth_gpu_valid = synth_us > 0;
+    sample.synth_gpu_tail_only = synth_tail_only;
+    xrfg::AutoMultiplierDecision decision{};
+    unsigned min_m_diag{}, max_m_diag{};
+    {
+        std::scoped_lock lock(state.auto_multiplier_mutex);
+        decision = state.auto_multiplier.observe(sample);
+        min_m_diag = state.auto_multiplier.min_multiplier();
+        max_m_diag = state.auto_multiplier.max_multiplier();
+    }
+    state.auto_multiplier_current.store(std::clamp(decision.multiplier, 1U, 4U), std::memory_order_release);
+    if (decision.changed) {
+        state.auto_last_synth_packed.store(0, std::memory_order_relaxed);
+        const auto app_us = static_cast<std::uint64_t>(std::max(0.F, decision.p90_app_ms * 1000.F));
+        const auto gpu_x10 = static_cast<std::uint64_t>(std::clamp(decision.gpu_util_percent, 0.F, 100.F) * 10.F);
+        const auto proj_x10 = static_cast<std::uint64_t>(std::clamp(decision.projected_lower_gpu_ratio * 100.F, 0.F, 1000.F) * 10.F);
+        xrfg::bridge_flight_logger().event(
+            xrfg::BridgeFlightOperation::presenter_transition,
+            123100,
+            static_cast<std::uint64_t>(decision.previous_multiplier) |
+                (static_cast<std::uint64_t>(decision.multiplier) << 8) |
+                (static_cast<std::uint64_t>(decision.reason) << 16),
+            (app_us & 0xFFFFFFFFULL) | (gpu_x10 << 32),
+            (proj_x10 & 0xFFFFFFFFULL) | (static_cast<std::uint64_t>(synth_us) << 32));
+    } else if (xrfg::bridge_flight_logger().enabled() &&
+               (state.auto_last_diag_ns == 0 || now_ns - state.auto_last_diag_ns >= 1'000'000'000LL)) {
+        state.auto_last_diag_ns = now_ns;
+        const auto app_us = static_cast<std::uint64_t>(std::max(0.F, decision.p90_app_ms * 1000.F));
+        const auto gpu_x10 = static_cast<std::uint64_t>(std::clamp(decision.gpu_util_percent, 0.F, 100.F) * 10.F);
+        const auto proj_x10 = static_cast<std::uint64_t>(std::clamp(decision.projected_lower_gpu_ratio * 100.F, 0.F, 1000.F) * 10.F);
+        const auto learned_us = static_cast<std::uint64_t>(std::max(0.F, decision.learned_synth_ms * 1000.F));
+        xrfg::bridge_flight_logger().event(
+            xrfg::BridgeFlightOperation::presenter_transition,
+            123102,
+            static_cast<std::uint64_t>(decision.multiplier) |
+                (static_cast<std::uint64_t>(min_m_diag) << 8) |
+                (static_cast<std::uint64_t>(max_m_diag) << 16) |
+                (static_cast<std::uint64_t>(decision.diagnostic_flags) << 24),
+            (app_us & 0xFFFFFFFFULL) | (gpu_x10 << 32),
+            (proj_x10 & 0xFFFFFFFFULL) | (learned_us << 32));
+    }
+}
+// Effective output multiplier published to RuntimeStatus / status.json.
+// Independent AER 4X doubles coherent pairs (directly or in a second stage)
+// while keeping stage-1 native_frame_multiplier() at 2X.
+[[nodiscard]] unsigned published_frame_multiplier(const SessionState& state) noexcept {
+    if (state.auto_multiplier_active.load(std::memory_order_acquire))
+        return active_frame_multiplier(state);
+    if (state.independent_pacing && state.nvidia_options.ofr &&
+        state.independent_aer_double_requested && !state.afw_only &&
+        !state.independent_aer_double_unavailable.load(std::memory_order_relaxed)) {
+        return 4U;
+    }
+    return native_frame_multiplier(state);
+}
 bool independent_osr_optical_pair(const SessionState& state) {
     if(!state.independent_pacing || !state.menu_enabled || !state.luke_afw_enabled || state.afw_only ||
         !state.dispatch->steamvr_runtime || state.nvidia_options.ofr || state.nvidia_options.rife_model>=0 ||
@@ -2296,7 +2546,7 @@ bool independent_osr_optical_pair(const SessionState& state) {
 bool independent_stereo_recovery(const SessionState& state) noexcept {
     return state.independent_pacing && state.menu_enabled &&
         state.graphics_binding==SessionGraphicsBinding::d3d12 &&
-        !state.d3d11_bridge && !state.vulkan_bridge && !state.djules_route &&
+        !state.vulkan_bridge && !state.djules_route &&
         !state.luke_afw_enabled && !state.nvidia_options.ofr && state.nvidia_options.rife_model<0 &&
         state.frame_generation_mode==xrfg::D3D12FrameGenerationMode::ofxr &&
         native_frame_multiplier(state)>=2 && native_frame_multiplier(state)<=4;
@@ -3097,6 +3347,10 @@ struct SwapchainState {
     // Which horizontal half of the image that eye's view is, 0 or 1; -1 when
     // it is not one (DlssReleasedEyeIdentity::both_eyes).
     std::atomic<int> projection_half_view{-1};
+    // True when a two-view projection submits Left in [0, width/2) and Right in
+    // [width/2, width) on this swapchain (including portrait-eye SBS such as
+    // 4992x2688 where width < 2 * height).
+    std::atomic<bool> projection_sbs{false};
     xrfg::DlssReleasedEyeIdentity fsr_eye_identity{}; // protected by swapchain mutex
     // Watermark captured on entry to the release of this exact color ticket.
     // R15 and ordinary D3D12 FSR exact joins write/read this watermark.
@@ -3461,6 +3715,11 @@ struct ObservedSpace {
 };
 std::unordered_map<XrSpace, ObservedSpace> g_observed_spaces; // g_state_mutex
 std::atomic<std::uint64_t> g_space_sample_id{1};
+// Must follow every registry above: destroyed first at process exit, so
+// lookups made by element destructors see the teardown (registry_teardown.hpp).
+constinit std::atomic_bool g_registries_torn_down{false};
+xrfg::RegistryTeardownMarker g_registry_teardown_marker{g_registries_torn_down};
+[[nodiscard]] bool registries_live() noexcept { return xrfg::registries_live(g_registries_torn_down); }
 
 template <typename Function>
 [[nodiscard]] XrResult guard_c_api_boundary(Function&& function) noexcept {
@@ -3474,12 +3733,14 @@ template <typename Function>
 }
 
 [[nodiscard]] std::shared_ptr<Dispatch> find_dispatch(XrInstance instance) {
+    if (!registries_live()) return nullptr;
     std::scoped_lock lock(g_state_mutex);
     const auto iterator = g_instances.find(instance);
     return iterator == g_instances.end() ? nullptr : iterator->second;
 }
 
 [[nodiscard]] std::shared_ptr<SessionState> find_session(XrSession session) {
+    if (!registries_live()) return nullptr;
     std::scoped_lock lock(g_state_mutex);
     const auto iterator = g_sessions.find(session);
     return iterator == g_sessions.end() ? nullptr : iterator->second;
@@ -3505,7 +3766,7 @@ bool early_source_capture(const SwapchainState& chain) noexcept {
 }
 
 bool session_has_independent_guide_consumer(const SessionState& state) noexcept {
-    return xrfg::neural_rendering::status().enabled || state.uevr_osr_active.load(std::memory_order_acquire);
+    return xrfg::neural_rendering::status().enabled || session_afr_osr_active(state);
 }
 
 void configure_session_guide_capture(const SessionState& state) {
@@ -3524,6 +3785,8 @@ void configure_session_guide_capture(const SessionState& state) {
             (!state.afw_only && temporal_generation_requested()) || selected_afw_mode()!=0));
     if(!enabled)
         xrfg::configure_dlss_motion_vector_tracking(false);
+    else if(xrfg::neural_rendering::post_tonemap_active())
+        xrfg::configure_dlss_motion_vector_tracking(true);
     xrfg::configure_ngx_guide_capture(state.d3d12_queue.Get(),enabled);
     if(state.vulkan_bridge)
         xrfg::native_vulkan::configure_guide_capture(state.vulkan_binding,state.d3d12_device.Get(),
@@ -3644,14 +3907,298 @@ void bind_private_delivery_metrics(const std::shared_ptr<SessionState>& state) {
 }
 
 [[nodiscard]] std::shared_ptr<SwapchainState> find_swapchain(XrSwapchain swapchain) {
+    if (!registries_live()) return nullptr;
     std::scoped_lock lock(g_state_mutex);
     const auto iterator = g_swapchains.find(swapchain);
     return iterator == g_swapchains.end() ? nullptr : iterator->second;
 }
 
+void observe_projection_depth_bindings(
+    SessionState& state,
+    const XrFrameEndInfo* end_info) {
+    if (end_info == nullptr || end_info->layers == nullptr) return;
+    std::unordered_map<XrSwapchain, SessionState::XrDepthBinding> observed;
+    for (std::uint32_t layer_index = 0; layer_index < end_info->layerCount; ++layer_index) {
+        const auto* layer = end_info->layers[layer_index];
+        if (layer == nullptr || layer->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
+        const auto* projection = reinterpret_cast<const XrCompositionLayerProjection*>(layer);
+        if (projection->views == nullptr) continue;
+        for (std::uint32_t view_index = 0; view_index < projection->viewCount; ++view_index) {
+            const auto& view = projection->views[view_index];
+            const XrSwapchain color_swapchain = view.subImage.swapchain;
+            if (color_swapchain == XR_NULL_HANDLE) continue;
+            const auto* node = static_cast<const XrBaseInStructure*>(view.next);
+            while (node != nullptr) {
+                if (node->type == XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR) {
+                    const auto* depth_info =
+                        reinterpret_cast<const XrCompositionLayerDepthInfoKHR*>(node);
+                    const XrSwapchain depth_swapchain = depth_info->subImage.swapchain;
+                    const auto& rect = depth_info->subImage.imageRect;
+                    if (depth_swapchain != XR_NULL_HANDLE &&
+                        depth_info->subImage.imageArrayIndex == 0 &&
+                        rect.offset.x >= 0 && rect.offset.y >= 0 &&
+                        rect.extent.width > 0 && rect.extent.height > 0) {
+                        const auto rx = static_cast<std::uint32_t>(rect.offset.x);
+                        const auto ry = static_cast<std::uint32_t>(rect.offset.y);
+                        const auto rw = static_cast<std::uint32_t>(rect.extent.width);
+                        const auto rh = static_cast<std::uint32_t>(rect.extent.height);
+                        const bool inverted =
+                            (depth_info->nearZ > depth_info->farZ && depth_info->farZ >= 0.0f) ||
+                            (depth_info->minDepth > depth_info->maxDepth);
+                        auto it = observed.find(color_swapchain);
+                        if (it == observed.end()) {
+                            observed.emplace(color_swapchain, SessionState::XrDepthBinding{
+                                depth_swapchain, rx, ry, rw, rh, inverted});
+                        } else if (it->second.depth_swapchain == depth_swapchain) {
+                            // Double-wide swapchain: merge both eye rects into their union.
+                            const std::uint32_t min_x = std::min(it->second.x, rx);
+                            const std::uint32_t min_y = std::min(it->second.y, ry);
+                            const std::uint32_t max_x = std::max(it->second.x + it->second.width, rx + rw);
+                            const std::uint32_t max_y = std::max(it->second.y + it->second.height, ry + rh);
+                            it->second.x = min_x;
+                            it->second.y = min_y;
+                            it->second.width = max_x - min_x;
+                            it->second.height = max_y - min_y;
+                            it->second.depth_inverted = it->second.depth_inverted || inverted;
+                        }
+                    }
+                    break;
+                }
+                node = node->next;
+            }
+        }
+    }
+    if (!observed.empty()) {
+        std::scoped_lock lock(state.xr_depth_bindings_mutex);
+        for (const auto& [color_sc, binding] : observed) {
+            state.xr_depth_bindings[color_sc] = binding;
+        }
+    }
+}
+
+[[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Resource> resolve_xr_depth_for_nr(
+    SessionState& session,
+    XrSwapchain color_swapchain,
+    xrfg::neural_rendering::PostTonemapRequest& req) {
+    SessionState::XrDepthBinding binding{};
+    {
+        std::scoped_lock lock(session.xr_depth_bindings_mutex);
+        const auto it = session.xr_depth_bindings.find(color_swapchain);
+        if (it == session.xr_depth_bindings.end()) return nullptr;
+        binding = it->second;
+    }
+    if (binding.depth_swapchain == XR_NULL_HANDLE || binding.depth_swapchain == color_swapchain) {
+        return nullptr;
+    }
+    const auto depth_chain = find_swapchain(binding.depth_swapchain);
+    if (!depth_chain) return nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Resource> depth_res;
+    {
+        std::scoped_lock lock(depth_chain->mutex);
+        if (!depth_chain->last_released_index) return nullptr;
+        const std::uint32_t idx = *depth_chain->last_released_index;
+        if (idx >= depth_chain->enumerated_d3d12_images.size()) return nullptr;
+        depth_res = depth_chain->enumerated_d3d12_images[idx];
+    }
+    if (!depth_res) return nullptr;
+    const D3D12_RESOURCE_DESC desc = depth_res->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        desc.SampleDesc.Count != 1 ||
+        desc.DepthOrArraySize != 1 ||
+        (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
+        return nullptr;
+    }
+    req.depth = depth_res.Get();
+    req.depth_state = depth_chain->bridge
+        ? D3D12_RESOURCE_STATE_COMMON
+        : D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    req.depth_x = binding.x;
+    req.depth_y = binding.y;
+    req.depth_width = binding.width;
+    req.depth_height = binding.height;
+    req.depth_inverted = binding.depth_inverted;
+    return depth_res;
+}
+
+bool session_osr_nr_guide(const SessionState& session, XrSwapchain swapchain,
+    std::shared_ptr<const xrfg::DlssMotionVectorFrame>& out_guide,
+    bool& forbid_raw_fallback) noexcept;
+
+[[nodiscard]] bool run_post_tonemap_for_swapchain(
+    const std::shared_ptr<SwapchainState>& state,
+    ID3D12Resource* nr_target,
+    D3D12_RESOURCE_STATES nr_target_state,
+    const std::shared_ptr<const xrfg::DlssMotionVectorSet>& pending_motion_vectors,
+    std::uint64_t release_publication) {
+    if (!state || !state->session || !state->session->d3d12_device ||
+        !state->session->d3d12_queue || !nr_target) {
+        return false;
+    }
+
+    int phys_eye = -1;
+    if (state->dlss_logical_eye_index) {
+        phys_eye = static_cast<int>(*state->dlss_logical_eye_index);
+    } else {
+        const int pe = state->projection_eye.load(std::memory_order_relaxed);
+        if (pe == 0 || pe == 1) phys_eye = pe;
+    }
+
+    const unsigned int swapW = state->create_info.width;
+    const unsigned int swapH = state->create_info.height;
+    const bool projection_sbs = state->projection_sbs.load(std::memory_order_relaxed);
+    const bool split_sbs = (phys_eye < 0) &&
+        swapH >= 256U && (swapW % 2U) == 0U &&
+        (projection_sbs || swapW >= swapH * 2U);
+
+    std::shared_ptr<const xrfg::DlssMotionVectorSet> guide_set = pending_motion_vectors;
+    if ((!guide_set || guide_set->eye_count == 0) && !state->session->luke_afw_enabled) {
+        const int proj_eye = state->projection_eye.load(std::memory_order_relaxed);
+        auto res = xrfg::resolve_dlss_motion_vectors(
+            nr_target, state->session->d3d12_queue.Get(), proj_eye, release_publication);
+        if (res && res->eye_count >= 1) {
+            guide_set = std::move(res);
+        }
+    }
+
+    auto fill_dlss_guide = [](
+        xrfg::neural_rendering::PostTonemapRequest& req,
+        const xrfg::DlssMotionVectorFrame& g,
+        int split_half_eye) {
+        req.depth = g.depth.Get();
+        req.depth_state = g.depth_resource_state;
+        req.depth_x = g.depth_x;
+        req.depth_y = g.depth_y;
+        req.depth_width = g.depth_width;
+        req.depth_height = g.depth_height;
+        req.motion = g.motion_vectors.Get();
+        req.motion_state = g.resource_state;
+        req.motion_x = g.motion_x;
+        req.motion_y = g.motion_y;
+        req.motion_width = g.motion_width;
+        req.motion_height = g.motion_height;
+        if (split_half_eye == 0 || split_half_eye == 1) {
+            const unsigned int d_half = g.depth_width / 2U;
+            const unsigned int m_half = g.motion_width / 2U;
+            if (d_half > 0U && m_half > 0U) {
+                req.depth_x = g.depth_x + static_cast<unsigned int>(split_half_eye) * d_half;
+                req.depth_width = d_half;
+                req.motion_x = g.motion_x + static_cast<unsigned int>(split_half_eye) * m_half;
+                req.motion_width = m_half;
+            }
+        }
+        req.mv_scale_x = g.scale_x;
+        req.mv_scale_y = g.scale_y;
+        req.depth_inverted = g.depth_inverted;
+        req.reset = g.reset;
+        req.guide_fence = g.producer_fence.Get();
+        req.guide_fence_value = g.producer_fence_value;
+    };
+
+    if (!split_sbs) {
+        std::shared_ptr<const xrfg::DlssMotionVectorFrame> guide;
+        bool forbid_raw_guide_fallback = false;
+        static_cast<void>(session_osr_nr_guide(
+            *state->session, state->handle, guide, forbid_raw_guide_fallback));
+        if (!guide && !forbid_raw_guide_fallback) {
+            if (guide_set && guide_set->eye_count >= 1 &&
+                guide_set->eyes[0] && guide_set->eyes[0]->depth &&
+                guide_set->eyes[0]->motion_vectors) {
+                guide = guide_set->eyes[0];
+            }
+            if (!guide) {
+                // Tolerates an unsubmitted in-flight latest NGX publication
+                // (before ExecuteCommandLists stamps producer_fence) and
+                // multi-stream games so Post-Tonemap NR never flashes off.
+                guide = xrfg::resolve_latest_submitted_dlss_guide(
+                    state->session->d3d12_queue.Get(),
+                    state->session->d3d12_device.Get());
+            }
+        }
+        xrfg::neural_rendering::PostTonemapRequest req{};
+        req.view_id = 0xF0000000u | (phys_eye >= 0
+            ? static_cast<unsigned int>(phys_eye + 1)
+            : static_cast<unsigned int>(handle_value(state->handle) & 0xFFFFu));
+        req.physical_eye = phys_eye;
+        req.device = state->session->d3d12_device.Get();
+        req.queue = state->session->d3d12_queue.Get();
+        req.target = nr_target;
+        req.target_state = nr_target_state;
+        Microsoft::WRL::ComPtr<ID3D12Resource> xr_depth_keepalive;
+        if (guide && guide->depth && guide->motion_vectors) {
+            fill_dlss_guide(req, *guide, -1);
+        } else {
+            xr_depth_keepalive = resolve_xr_depth_for_nr(*state->session, state->handle, req);
+        }
+        req.preserve_top_rows = state->session->luke_afw_enabled ? 16u : 0u;
+        return xrfg::neural_rendering::post_tonemap(req);
+    }
+
+    // Double-wide side-by-side stereo swapchain: run Left (eye 0) and Right
+    // (eye 1) as independent per-eye passes so each eye receives its own
+    // foveated region, canted optical center / gaze, NR temporal history,
+    // and matching per-eye depth & motion guides.
+    const unsigned int eyeW = swapW / 2U;
+    bool any_applied = false;
+    for (int eye = 0; eye < 2; ++eye) {
+        xrfg::neural_rendering::PostTonemapRequest req{};
+        req.view_id = 0xF0000001u + static_cast<unsigned int>(eye);
+        req.physical_eye = eye;
+        req.device = state->session->d3d12_device.Get();
+        req.queue = state->session->d3d12_queue.Get();
+        req.target = nr_target;
+        req.target_state = nr_target_state;
+        req.target_x = static_cast<unsigned int>(eye) * eyeW;
+        req.target_y = 0u;
+        req.target_width = eyeW;
+        req.target_height = swapH;
+
+        std::shared_ptr<const xrfg::DlssMotionVectorFrame> guide;
+        int split_half = -1;
+        if (guide_set && guide_set->eye_count >= 2 &&
+            guide_set->eyes[static_cast<std::size_t>(eye)] &&
+            guide_set->eyes[static_cast<std::size_t>(eye)]->depth &&
+            guide_set->eyes[static_cast<std::size_t>(eye)]->motion_vectors) {
+            guide = guide_set->eyes[static_cast<std::size_t>(eye)];
+        } else if (guide_set && guide_set->eye_count == 1 &&
+                   guide_set->eyes[0] &&
+                   guide_set->eyes[0]->depth &&
+                   guide_set->eyes[0]->motion_vectors &&
+                   guide_set->eyes[0]->output_width == swapW &&
+                   (guide_set->eyes[0]->depth_width % 2U) == 0U &&
+                   (guide_set->eyes[0]->motion_width % 2U) == 0U) {
+            guide = guide_set->eyes[0];
+            split_half = eye;
+        }
+
+        Microsoft::WRL::ComPtr<ID3D12Resource> xr_depth_keepalive;
+        if (guide && guide->depth && guide->motion_vectors) {
+            fill_dlss_guide(req, *guide, split_half);
+        } else {
+            xr_depth_keepalive = resolve_xr_depth_for_nr(*state->session, state->handle, req);
+            if (xr_depth_keepalive && req.depth) {
+                const auto dDesc = req.depth->GetDesc();
+                const unsigned int dw = req.depth_width ? req.depth_width : static_cast<unsigned int>(dDesc.Width);
+                const unsigned int dh = req.depth_height ? req.depth_height : dDesc.Height;
+                if ((dw % 2U) == 0U && ((projection_sbs && dw == swapW) || dw >= dh * 2U)) {
+                    const unsigned int dHalf = dw / 2U;
+                    req.depth_x += static_cast<unsigned int>(eye) * dHalf;
+                    req.depth_width = dHalf;
+                    req.depth_height = dh;
+                }
+            }
+        }
+        req.preserve_top_rows = state->session->luke_afw_enabled ? 16u : 0u;
+        if (xrfg::neural_rendering::post_tonemap(req)) {
+            any_applied = true;
+        }
+    }
+    return any_applied;
+}
+
 [[nodiscard]] std::vector<std::shared_ptr<SwapchainState>> find_swapchains(
     const std::shared_ptr<SessionState>& session) {
     std::vector<std::shared_ptr<SwapchainState>> matches;
+    if (!registries_live()) return matches;
     std::scoped_lock lock(g_state_mutex);
     for (const auto& [handle, state] : g_swapchains) {
         (void)handle;
@@ -3665,6 +4212,7 @@ void bind_private_delivery_metrics(const std::shared_ptr<SessionState>& state) {
 [[nodiscard]] std::vector<std::shared_ptr<SwapchainState>> find_swapchains(
     const std::shared_ptr<Dispatch>& dispatch) {
     std::vector<std::shared_ptr<SwapchainState>> matches;
+    if (!registries_live()) return matches;
     std::scoped_lock lock(g_state_mutex);
     for (const auto& [handle, state] : g_swapchains) {
         (void)handle;
@@ -3743,6 +4291,7 @@ void bind_private_delivery_metrics(const std::shared_ptr<SessionState>& state) {
 [[nodiscard]] std::vector<std::shared_ptr<SessionState>> find_sessions(
     const std::shared_ptr<Dispatch>& dispatch) {
     std::vector<std::shared_ptr<SessionState>> matches;
+    if (!registries_live()) return matches;
     std::scoped_lock lock(g_state_mutex);
     for (const auto& [handle, state] : g_sessions) {
         (void)handle;
@@ -3917,12 +4466,18 @@ void observe_application_frame_thread(SessionState& state, bool ending) noexcept
     auto& id = ending ? state.application_end_thread_id : state.application_wait_thread_id;
     id = GetCurrentThreadId();
     if (ending) state.application_end_thread.store(id, std::memory_order_relaxed);
-    if (!state.split_frame_loop && state.application_wait_thread_id && state.application_end_thread_id &&
-        state.application_wait_thread_id != state.application_end_thread_id) {
-        state.split_frame_loop = true;
-        xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
-            600, state.application_wait_thread_id, state.application_end_thread_id,
-            static_cast<std::uint64_t>(state.graphics_binding));
+    if (state.application_wait_thread_id && state.application_end_thread_id) {
+        if (state.split_frame_loop || state.application_wait_thread_id != state.application_end_thread_id) {
+            if (!state.split_frame_loop) {
+                state.split_frame_loop = true;
+                xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
+                    600, state.application_wait_thread_id, state.application_end_thread_id,
+                    static_cast<std::uint64_t>(state.graphics_binding));
+            }
+            state.application_thread_model.store(2U, std::memory_order_release);
+        } else {
+            state.application_thread_model.store(1U, std::memory_order_release);
+        }
     }
 }
 
@@ -3931,7 +4486,8 @@ void observe_application_frame_thread(SessionState& state, bool ending) noexcept
     std::shared_ptr<GeneratedFrameEndInfo> seed_frame = nullptr,
     bool preserve_virtual_timeline = false) noexcept;
 void stop_continuous_presenter(
-    const std::shared_ptr<SessionState>& state) noexcept;
+    const std::shared_ptr<SessionState>& state,
+    bool session_ending = true) noexcept;
 [[nodiscard]] bool continuous_presenter_active(
     const std::shared_ptr<SessionState>& state) noexcept;
 [[nodiscard]] bool three_slot_generation_session(
@@ -4224,12 +4780,10 @@ void destroy_frame_generation_swapchains(
 }
 
 // Projection synthesis consumes color history; native depth guides retain
-// their own source resources and capture path. Ordinary private D12 does not
-// consume a second temporal ring of depth copies, regardless of flow backend.
-[[nodiscard]] bool omit_native_depth_history(const SessionState& session) noexcept {
-    return session.nvidia_new_route || (!session.independent_pacing && session.private_runtime && session.dispatch->steamvr_runtime &&
-        session.graphics_binding==SessionGraphicsBinding::d3d12 && !session.luke_afw_enabled &&
-        !session.d3d11_bridge && !session.vulkan_bridge);
+// their own source resources and capture path. No route or runtime consumes
+// a second temporal ring of depth copies.
+[[nodiscard]] bool omit_native_depth_history(const SessionState& /*session*/) noexcept {
+    return true;
 }
 
 [[nodiscard]] std::optional<D3D12_RESOURCE_STATES> required_release_state(
@@ -4245,11 +4799,11 @@ void destroy_frame_generation_swapchains(
                     : D3D12_RESOURCE_STATE_DEPTH_WRITE;
 }
 
-// Independent real/generated endpoints own distinct native publication sinks.
-// The first coherent AER endpoint can be delivered before its peer is ready;
-// this is the fixed policy for both stereo and AER, not a saved game setting.
-bool separate_native_publications(const SessionState& session) noexcept {
-    return session.independent_pacing && !(session.dispatch && session.dispatch->pimax_runtime);
+// All runtimes under PrivateOpenXrRuntime share each application color
+// swapchain's native sink on lane 0 across real and generated publications,
+// avoiding extra runtime swapchains and their compositor VRAM overhead.
+bool separate_native_publications(const SessionState& /*session*/) noexcept {
+    return false;
 }
 
 struct CreatedPrivateSwapchain {
@@ -4534,6 +5088,9 @@ create_d3d12_frame_generation_swapchains(
         private_info.next = nullptr;
         private_info.usageFlags |=
             XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+        // Synthesis and publication write only mip 0. Keeping unused lower mips
+        // adds ~33% VRAM across private rings, staging textures, and native sinks.
+        private_info.mipCount = 1;
         XrResult refusal = XR_SUCCESS;
         if (!create_current_ring(state, private_info, &current, &refusal,
                 state->session->luke_afw_enabled ? kCurrentSlotCount + 1 :
@@ -4834,7 +5391,7 @@ create_d3d11_frame_generation_swapchains(
             std::span<ID3D11Texture2D* const>(
                 synthetic.d3d11_resources.data(),
                 synthetic.d3d11_resources.size()),
-            &interop_failure_stage, session->independent_pacing);
+            &interop_failure_stage, true);
         if (FAILED(gpu_result)) {
             if (failure_reason != nullptr) {
                 *failure_reason =
@@ -5025,6 +5582,7 @@ void refresh_native_generation_capacity(SessionState& state) noexcept {
     }
     state.native_dlss_generated_frames=xrfg::native_dlssg_max_generated_frames(
         state.d3d12_device.Get(),state.luke_afw_enabled);
+    configure_auto_multiplier(state);
 }
 
 // Optical flow needs the application's XR colors, not AFW's native guides.
@@ -5462,9 +6020,14 @@ void finish_session_generation_creation(const std::shared_ptr<SessionState>& ses
             log_swapchain_eligibility(state, reason, detail, auxiliary);
             return !budget_refusal(reason);
         }
+        bool drop_composition_capture = false;
         {
             std::scoped_lock lock(state->mutex);
             state->frame_generation = std::move(candidate);
+            drop_composition_capture = !state->composition_referenced && state->composition_capture != nullptr;
+        }
+        if (drop_composition_capture) {
+            destroy_composition_capture(state);
         }
         state->generation_eligible_pending = false;
         state->generation_refusal = SwapchainEligibilityReason::ready;
@@ -5749,6 +6312,29 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_set_presentation_transform_ofxr(
 void uevr_afr_observe_locate(SessionState& session, const XrViewLocateInfo& info,
     const XrViewState& view_state, std::uint32_t count, const XrView* views);
 bool uevr_afr_osr_overlay_active(const SessionState& session) noexcept;
+bool uevr_afr_inside(const SessionState& session) noexcept;
+bool uevr_reports_aer() noexcept;
+bool uevr_afr_nr_guide(const SessionState& session, XrSwapchain swapchain,
+    std::shared_ptr<const xrfg::DlssMotionVectorFrame>& out_guide,
+    bool& forbid_raw_fallback) noexcept;
+void ref_afr_observe_locate(SessionState& session, const XrViewLocateInfo& info,
+    const XrViewState& view_state, std::uint32_t count, const XrView* views);
+bool ref_afr_osr_overlay_active(const SessionState& session) noexcept;
+bool ref_afr_inside(const SessionState& session) noexcept;
+bool ref_reports_aer() noexcept;
+bool ref_afr_nr_guide(const SessionState& session, XrSwapchain swapchain,
+    std::shared_ptr<const xrfg::DlssMotionVectorFrame>& out_guide,
+    bool& forbid_raw_fallback) noexcept;
+
+bool session_osr_nr_guide(const SessionState& session, XrSwapchain swapchain,
+    std::shared_ptr<const xrfg::DlssMotionVectorFrame>& out_guide,
+    bool& forbid_raw_fallback) noexcept {
+    if (session.uevr_afr && uevr_afr_nr_guide(session, swapchain, out_guide, forbid_raw_fallback))
+        return true;
+    if (session.ref_afr && ref_afr_nr_guide(session, swapchain, out_guide, forbid_raw_fallback))
+        return true;
+    return false;
+}
 
 XRAPI_ATTR XrResult XRAPI_CALL layer_locate_views(
     XrSession session, const XrViewLocateInfo* info, XrViewState* view_state,
@@ -5763,6 +6349,8 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_locate_views(
             blackbar_record_locate(*state,*info,views[0].pose);
         if (XR_SUCCEEDED(result) && info && view_state && count && state->uevr_afr)
             uevr_afr_observe_locate(*state, *info, *view_state, *count, views);
+        if (XR_SUCCEEDED(result) && info && view_state && count && state->ref_afr)
+            ref_afr_observe_locate(*state, *info, *view_state, *count, views);
 #if defined(_WIN64)
         if (state->realvr_resolution && XR_SUCCEEDED(result) && info &&
             info->viewConfigurationType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO &&
@@ -5848,6 +6436,7 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_create_reference_space(XrSession session,
 
 template <typename Function>
 [[nodiscard]] Function panel_gesture_next(Function Dispatch::PanelGesture::*member) {
+    if (!registries_live()) return nullptr;
     std::scoped_lock lock(g_state_mutex);
     if(g_instances.size()!=1)return nullptr;
     for (const auto& [handle, dispatch] : g_instances) {
@@ -6102,6 +6691,58 @@ XrResult resolve_global_function(const char* name, PFN_xrVoidFunction* function)
         return XR_ERROR_FUNCTION_UNSUPPORTED;
     }
     return XR_SUCCESS;
+}
+
+// During xrCreateApiLayerInstance an immediate downstream layer may reject
+// XR_NULL_HANDLE lookups (e.g. when openxr_loader is linked statically) or
+// return openxr_loader.dll's own trampoline, which fails when re-entered
+// inside xrCreateInstance. Walk nextInfo bottom-up so the runtime's own
+// enumerator is queried first, and probe each candidate before accepting it.
+[[nodiscard]] PFN_xrEnumerateInstanceExtensionProperties
+resolve_enumerate_instance_extensions(const XrApiLayerCreateInfo* layer_info) {
+    const auto probe = [](PFN_xrEnumerateInstanceExtensionProperties candidate) noexcept -> bool {
+        if (candidate == nullptr) {
+            return false;
+        }
+        std::uint32_t count = 0;
+        return XR_SUCCEEDED(candidate(nullptr, 0, &count, nullptr)) && count > 0;
+    };
+
+    std::array<const XrApiLayerNextInfo*, 32> nodes{};
+    std::size_t node_count = 0;
+    for (const XrApiLayerNextInfo* node = layer_info ? layer_info->nextInfo : nullptr;
+         node != nullptr && node_count < nodes.size();
+         node = node->next) {
+        if (node->structType != XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO ||
+            node->structVersion < XR_API_LAYER_NEXT_INFO_STRUCT_VERSION ||
+            node->structSize < sizeof(XrApiLayerNextInfo) ||
+            node->nextGetInstanceProcAddr == nullptr) {
+            break;
+        }
+        nodes[node_count++] = node;
+    }
+
+    for (std::size_t index = node_count; index > 0; --index) {
+        PFN_xrEnumerateInstanceExtensionProperties enumerate = nullptr;
+        if (XR_SUCCEEDED(nodes[index - 1]->nextGetInstanceProcAddr(
+                XR_NULL_HANDLE,
+                "xrEnumerateInstanceExtensionProperties",
+                reinterpret_cast<PFN_xrVoidFunction*>(&enumerate))) &&
+            probe(enumerate)) {
+            return enumerate;
+        }
+    }
+
+    PFN_xrVoidFunction global_fn = nullptr;
+    if (XR_SUCCEEDED(resolve_global_function(
+            "xrEnumerateInstanceExtensionProperties", &global_fn))) {
+        const auto enumerate =
+            reinterpret_cast<PFN_xrEnumerateInstanceExtensionProperties>(global_fn);
+        if (probe(enumerate)) {
+            return enumerate;
+        }
+    }
+    return nullptr;
 }
 
 [[nodiscard]] std::string augment_vulkan_extension_list(
@@ -6731,6 +7372,102 @@ void create_panel_gesture(
     }
 }
 
+void log_foveated_companion_status() noexcept {
+    try {
+        std::uint64_t flags = 0;
+        std::uint64_t enabled_count = 0;
+        std::uint64_t disabled_count = 0;
+        {
+            HMODULE mod = nullptr;
+            if (GetModuleHandleExW(0, xrfg::foveated::kFoveatedLayerDllName, &mod) && mod) {
+                flags |= (1ULL << 0);
+                FreeLibrary(mod);
+            }
+        }
+        if (xrfg::foveated::resolve_api()) {
+            flags |= (1ULL << 1);
+        }
+        const auto dir = current_layer_directory();
+        if (!dir.empty()) {
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(
+                    dir / xrfg::foveated::kFoveatedLayerDllName, ec)) {
+                flags |= (1ULL << 2);
+            }
+            const std::wstring_view fov_prefix(xrfg::implicit_layer::kFoveatedManifestPrefix);
+            const std::wstring_view suffix(xrfg::implicit_layer::kManifestSuffix);
+            for (std::filesystem::directory_iterator it(dir, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                const std::wstring name = it->path().filename().wstring();
+                if (name.size() > fov_prefix.size() + suffix.size() &&
+                    _wcsnicmp(name.c_str(), fov_prefix.data(), fov_prefix.size()) == 0 &&
+                    _wcsicmp(name.c_str() + name.size() - suffix.size(), suffix.data()) == 0) {
+                    flags |= (1ULL << 6);
+                    break;
+                }
+            }
+        }
+        std::vector<wchar_t> name_buf(32768);
+        const std::wstring_view fov_prefix(xrfg::implicit_layer::kFoveatedManifestPrefix);
+        for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+            HKEY key = nullptr;
+            if (RegOpenKeyExW(
+                    root,
+                    xrfg::implicit_layer::kRegistrySubkey,
+                    0,
+                    KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+                    &key) != ERROR_SUCCESS) {
+                continue;
+            }
+            for (DWORD index = 0;; ++index) {
+                DWORD count = static_cast<DWORD>(name_buf.size());
+                DWORD type = 0;
+                DWORD value = 0;
+                DWORD value_size = sizeof(value);
+                const LSTATUS st = RegEnumValueW(
+                    key,
+                    index,
+                    name_buf.data(),
+                    &count,
+                    nullptr,
+                    &type,
+                    reinterpret_cast<BYTE*>(&value),
+                    &value_size);
+                if (st == ERROR_NO_MORE_ITEMS) break;
+                if (st != ERROR_SUCCESS && st != ERROR_MORE_DATA) break;
+                if (st != ERROR_SUCCESS) continue;
+                const std::wstring_view full_path(name_buf.data(), count);
+                const std::size_t sep = full_path.find_last_of(L"\\/");
+                const std::wstring_view filename =
+                    sep == std::wstring_view::npos ? full_path : full_path.substr(sep + 1);
+                if (filename.size() >= fov_prefix.size() &&
+                    _wcsnicmp(filename.data(), fov_prefix.data(), fov_prefix.size()) == 0 &&
+                    type == REG_DWORD && value_size == sizeof(DWORD)) {
+                    if (value == 0) {
+                        flags |= (1ULL << 3);
+                        ++enabled_count;
+                    } else {
+                        flags |= (1ULL << 4);
+                        ++disabled_count;
+                    }
+                }
+            }
+            RegCloseKey(key);
+        }
+        wchar_t env_buf[8]{};
+        if (GetEnvironmentVariableW(L"OFXR_DISABLE_FOVEATED_LAYER", env_buf, 8) > 0) {
+            flags |= (1ULL << 5);
+        }
+        xrfg::bridge_flight_logger().event(
+            xrfg::BridgeFlightOperation::presenter_transition,
+            605,
+            flags,
+            enabled_count,
+            disabled_count);
+    } catch (...) {
+    }
+}
+
 XrResult layer_create_api_layer_instance_impl(
     const XrInstanceCreateInfo* create_info,
     const XrApiLayerCreateInfo* layer_info,
@@ -6772,9 +7509,9 @@ XrResult layer_create_api_layer_instance_impl(
         for (std::uint32_t index = 0; index < create_info->enabledExtensionCount; ++index)
             requested |= std::strcmp(create_info->enabledExtensionNames[index],
                 XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME) == 0;
-        PFN_xrEnumerateInstanceExtensionProperties enumerate = nullptr;
-        if (!requested && load_function(next_get_instance_proc_addr, XR_NULL_HANDLE,
-                "xrEnumerateInstanceExtensionProperties", enumerate)) {
+        const PFN_xrEnumerateInstanceExtensionProperties enumerate =
+            requested ? nullptr : resolve_enumerate_instance_extensions(layer_info);
+        if (!requested && enumerate != nullptr) {
             std::uint32_t count{};
             if (XR_SUCCEEDED(enumerate(nullptr, 0, &count, nullptr))) {
                 std::vector<XrExtensionProperties> extensions(
@@ -6832,12 +7569,10 @@ XrResult layer_create_api_layer_instance_impl(
             (current_layer_directory() / L"ofxr_bridge.ini").c_str()) == 1;
         if (!asked_d3d12 && ((asked_d3d11 && bridge_requested_by_ini) ||
                             (asked_vulkan && vulkan_bridge_requested_by_ini))) {
-            PFN_xrEnumerateInstanceExtensionProperties enumerate_extensions = nullptr;
+            const PFN_xrEnumerateInstanceExtensionProperties enumerate_extensions =
+                resolve_enumerate_instance_extensions(layer_info);
             bool runtime_has_d3d12 = false;
-            if (XR_SUCCEEDED(next_get_instance_proc_addr(
-                    XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties",
-                    reinterpret_cast<PFN_xrVoidFunction*>(&enumerate_extensions))) &&
-                enumerate_extensions != nullptr) {
+            if (enumerate_extensions != nullptr) {
                 std::uint32_t count = 0;
                 if (XR_SUCCEEDED(enumerate_extensions(nullptr, 0, &count, nullptr)) && count > 0) {
                     std::vector<XrExtensionProperties> properties(
@@ -6872,15 +7607,15 @@ XrResult layer_create_api_layer_instance_impl(
     }
 
 #if !defined(_WIN64)
-    // 0.2 V576: the 32-bit layer is for 32-bit games, which are D3D11 ones. An
-    // instance that cannot make a D3D11 session gets the runtime's functions
-    // as they are, with the layer kept only to drop its record at
-    // xrDestroyInstance. A D3D11 instance that makes another session is
-    // handled at xrCreateSession.
-    if (!asked_d3d11) {
+    // 0.2 V576 (extended in v1275 to allow Vulkan): the 32-bit layer bridges
+    // D3D11 and Vulkan sessions. An instance that cannot make either gets the
+    // runtime's functions as they are, with the layer kept only to drop its
+    // record at xrDestroyInstance. A D3D11/Vulkan instance that makes another
+    // session type is handled at xrCreateSession.
+    if (!asked_d3d11 && !asked_vulkan) {
         XrInstance passthrough_instance = XR_NULL_HANDLE;
         const XrResult passthrough_result = next_create_api_layer_instance(
-            forwarded_create_info, &next_layer_info, &passthrough_instance);
+            create_info, &next_layer_info, &passthrough_instance);
         if (XR_FAILED(passthrough_result)) return passthrough_result;
         if (!load_function(next_get_instance_proc_addr, passthrough_instance,
                 "xrDestroyInstance", dispatch->destroy_instance)) {
@@ -6909,6 +7644,8 @@ XrResult layer_create_api_layer_instance_impl(
     if (XR_FAILED(result)) {
         return result;
     }
+    xrfg::foveated::reapply_config_if_loaded();
+    log_foveated_companion_status();
 
     const bool loaded =
         load_function(next_get_instance_proc_addr, created_instance, "xrDestroyInstance", dispatch->destroy_instance) &&
@@ -7202,17 +7939,28 @@ XrResult layer_create_session_impl(
     state->djules_triple_requested=game_preferences.triple_frame_gen;
     state->djules_deep_pipeline=state->djules_triple_requested || game_preferences.prefer_fps;
     xrfg::embedded::register_djules_pipeline(state->control_id, state->djules_deep_pipeline, state->djules_triple_requested);
+    const bool fidelity_fx_backend =
+        state->optical_flow_backend == xrfg::D3D12OpticalFlowBackend::fidelity_fx;
+    const bool enhanced_nvidia_input =
+        xrfg::nvidia_enhanced_flow_input(state->independent_pacing, state->nvidia_new_route);
+    const auto flow_encoding = xrfg::flow_encoding_for_session(
+        fidelity_fx_backend, state->independent_pacing, state->nvidia_new_route);
     state->nvidia_options = {
         static_cast<xrfg::D3D12NvidiaPerformancePreset>(initial_control.desired.preset),
         static_cast<xrfg::D3D12NvidiaInputScale>(initial_control.desired.scale),
         initial_control.desired.backward,
-        state->nvidia_new_route, xrfg::flow_encoding_for_route(state->nvidia_new_route), state->nvidia_new_route, initial_control.desired.native_scale};
+        enhanced_nvidia_input, flow_encoding, enhanced_nvidia_input, initial_control.desired.native_scale};
     state->nvidia_options.ofr=initial_control.desired.ofr&&initial_control.desired.enabled;
     state->nvidia_options.ofr_swap=initial_control.desired.ofr_swap;
     state->independent_aer_double_requested=initial_control.desired.independent_aer_double;
+    state->independent_pacing_priority.store(initial_control.desired.pacing_priority,std::memory_order_release);
     state->nvidia_options.rife_model=initial_control.desired.rife_model;
     state->nvidia_options.rife_resolution_percent=initial_control.desired.rife_resolution;
     state->nvidia_options.rife_multiplier=initial_control.desired.rife_multiplier;
+    state->auto_multiplier_requested=initial_control.desired.auto_multiplier;
+    state->auto_allow_1x_requested=initial_control.desired.auto_allow_1x;
+    state->auto_max_multiplier_requested=std::clamp(initial_control.desired.auto_max_multiplier,2,4);
+    state->nvidia_options.retain_native_outputs=state->auto_multiplier_requested;
     state->menu_enabled = initial_control.desired.enabled;
     state->frame_generation_mode = static_cast<xrfg::D3D12FrameGenerationMode>(initial_control.desired.frame_generation);
     state->luke_afw_enabled = xrfg::native_ingress::luke_detected();
@@ -7271,12 +8019,11 @@ XrResult layer_create_session_impl(
                 break;
             }
 #if !defined(_WIN64)
-            // 0.2 V576: the 32-bit layer bridges D3D11 alone. A D3D12 or Vulkan
-            // session is left with no binding, as one the layer does not
-            // recognise is: its swapchains are ineligible and its frames pass
-            // through.
-            if (next->type == XR_TYPE_GRAPHICS_BINDING_D3D12_KHR ||
-                next->type == XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR) {
+            // 0.2 V576 (extended in v1275 to allow Vulkan): the 32-bit layer
+            // bridges D3D11 and Vulkan alone. A D3D12 session is left with no
+            // binding, as one the layer does not recognise is: its swapchains
+            // are ineligible and its frames pass through.
+            if (next->type == XR_TYPE_GRAPHICS_BINDING_D3D12_KHR) {
                 binding_structure_type = next->type;
                 break;
             }
@@ -7297,6 +8044,7 @@ XrResult layer_create_session_impl(
                 const auto* binding = reinterpret_cast<const XrGraphicsBindingVulkanKHR*>(next);
                 state->vulkan_binding = {binding->instance, binding->physicalDevice,
                     binding->device, binding->queueFamilyIndex, binding->queueIndex};
+                xrfg::native_vulkan::note_session_binding(state->vulkan_binding);
                 probe_vulkan_interop_support(*binding);
                 state->graphics_binding = SessionGraphicsBinding::vulkan;
                 binding_structure_type = next->type;
@@ -7569,6 +8317,7 @@ XrResult layer_create_session_impl(
     if (XR_FAILED(result)) {
         return result;
     }
+    xrfg::foveated::reapply_config_if_loaded();
     state->handle = created_session;
     xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::steamvr_queue_configuration,
         binding_queue_result, handle_value(created_session),
@@ -7590,8 +8339,9 @@ XrResult layer_create_session_impl(
         if(xrfg::bridge_flight_logger().enabled())xrfg::bridge_flight_logger().flush();
         return XR_ERROR_INITIALIZATION_FAILED;
     }
-    // Before any frame call can reach the UEVR AFR hooks from another thread.
+    // Before any frame call can reach the UEVR/REFramework AFR hooks from another thread.
     if (GetModuleHandleW(L"UEVRBackend.dll")) state->uevr_afr = make_uevr_afr_osr_state();
+    else if (!state->luke_afw_enabled && reframework_runtime_present()) state->ref_afr = make_ref_afr_osr_state();
     log_video_memory(*state, VideoMemoryStage::session, 0);
     inspect_view_configuration(*state, *dispatch, instance, create_info ? create_info->systemId : XR_NULL_SYSTEM_ID);
 
@@ -7698,8 +8448,9 @@ XrResult layer_create_session_impl(
     // A queue of the layer's own for synthesis, so the GPU-side wait on the
     // optical flow fence does not sit in the middle of the application's
     // queue. Only for a native D3D12 application: a D3D11 one already runs
-    // synthesis on the bridge queue created just above.
-    if ((state->graphics_binding == SessionGraphicsBinding::d3d12 || state->independent_pacing) &&
+    // synthesis on the bridge queue created just above (or luke_synthesis_queue),
+    // and bit 8ULL on D3D11 sessions is reserved for native Luke D3D12 provenance.
+    if (state->graphics_binding == SessionGraphicsBinding::d3d12 &&
         state->d3d12_device && state->d3d12_queue) {
         D3D12_COMMAND_QUEUE_DESC synthesis_queue_description{};
         synthesis_queue_description.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -7758,7 +8509,7 @@ XrResult layer_create_session_impl(
         state->independent_pacing?xrfg::autonomous::kIndependentPacingMode:state->private_runtime?(state->private_runtime->director_enabled()?(single_director_pacing(*state)?1:2):0):0,state->dispatch->steamvr_runtime,state->afw_only,
         state->private_runtime && state->luke_afw_enabled && state->luke_shared_swapchains,
         false, // no title forces the INI-only sharing policy
-        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,0,session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),0,0,native_frame_multiplier(*state));
+        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,0,session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),0,0,0,0,published_frame_multiplier(*state),false,0,0,state->auto_multiplier_active.load(std::memory_order_acquire));
     return result;
 }
 
@@ -7771,7 +8522,7 @@ XrResult layer_destroy_session_impl(XrSession session) {
     finish_session_generation_creation(state);
     xrfg::stop_ngx_guide_capture(state->d3d12_queue.Get());
     stop_continuous_presenter(state);
-    if(state->private_runtime)state->private_runtime->stop();
+    if(state->private_runtime)state->private_runtime->stop(true);
     drain_binding_queue(state.get());
     state->fps_overlay.reset();
     for(auto& grip:state->panel_grip_spaces){if(grip && state->dispatch->destroy_space)state->dispatch->destroy_space(grip);grip=XR_NULL_HANDLE;}
@@ -7812,6 +8563,9 @@ XrResult layer_destroy_session_impl(XrSession session) {
         report.sessions = 0;
         report.aer_input_warning=false;
         report.uevr_blocker_mask=0;
+        report.app_thread_model=0;
+        report.eye_width=0;
+        report.eye_height=0;
         xrfg::autonomous::report_runtime(report);
         xrfg::autonomous::report_interface_telemetry({});
     }
@@ -7836,6 +8590,7 @@ void reset_frame_bookkeeping(const std::shared_ptr<SessionState>& state) {
         state->pipelined_presenter_start_requested = false;
         state->presenter_start_requested = false;
         state->split_frame_loop = false;
+        state->application_thread_model.store(0U, std::memory_order_release);
         state->presenter_restore_after_bypass = false;
         state->application_end_thread.store(0);
         state->history_capture_wait_period.store(0);
@@ -7987,7 +8742,8 @@ void update_luke_application_clock(SessionState& state, bool recognized, bool du
 // pacing reserve delays a rendered image. Ready ownership also limits future
 // renders, so draining a surplus queue never requires a producer End to wait.
 XrResult wait_for_independent_source_budget(SessionState& state,unsigned divisor=1,
-    IndependentSourceCredit* credit=nullptr,const std::shared_ptr<SessionState>& owner={}) {
+    IndependentSourceCredit* credit=nullptr,const std::shared_ptr<SessionState>& owner={},
+    std::int64_t cushion=0) {
     // This stop flag retires the generation worker, not the OpenXR session.
     // FG-off still uses the live private endpoint and must reach predict_frame.
     const auto reserve=[&] {if(credit)credit->acquire_locked(owner);};
@@ -8013,8 +8769,14 @@ XrResult wait_for_independent_source_budget(SessionState& state,unsigned divisor
         // Counting unfinished GPU work again here serializes the next render
         // behind native delivery while one GPU slot is actually free.
         // Expiry allowance must not expand the reservoir of ready images.
+        // An active dynamic jitter cushion may claim extra ready credits only
+        // within the fixed output-credit pool (kIndependentOutputCredits).
+        const auto credit_headroom=delivery.period>0 && xrfg::kIndependentOutputCredits>2*divisor
+            ? std::int64_t(xrfg::kIndependentOutputCredits-2*divisor)*delivery.period
+            : std::int64_t{};
+        const auto budget_cushion=std::clamp(cushion,std::int64_t{},credit_headroom);
         return xrfg::independent_delivery_budget_available(0,state.independent_outputs.size(),
-            delivery.pending,divisor,0,delivery.period);
+            delivery.pending,divisor,budget_cushion,delivery.period);
     };
     bool generation_needed=true;
     while(!available() && !state.presenter_stop_requested && XR_SUCCEEDED(state.presenter_failure)) {
@@ -8029,17 +8791,136 @@ XrResult wait_for_independent_source_budget(SessionState& state,unsigned divisor
         // separate mutex; bounded polling also observes it without lock inversion.
         state.presenter_condition.wait_for(lock,std::chrono::milliseconds(state.private_runtime?1:5));
     }
-    const auto result=!generation_needed || !state.menu_enabled?XR_SUCCESS:
+    const auto result=!generation_needed || !state.menu_enabled || state.presenter_demoting?XR_SUCCESS:
         state.presenter_stop_requested?XR_ERROR_SESSION_NOT_RUNNING:state.presenter_failure;
     if(XR_SUCCEEDED(result))reserve();
     const auto after=work();
     const auto source=state.next_source_sequence;
     lock.unlock();
     // Retained in the compact F9 sidecar; no GPU readback or additional fence.
+    const auto waited_ns = std::max<std::int64_t>(0,xrfg::interface_clock_ns()-entered);
+    if (state.auto_multiplier_active.load(std::memory_order_relaxed))
+        state.auto_frame_pacing_wait_ns.fetch_add(waited_ns, std::memory_order_relaxed);
     xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
-        110010,source,(std::uint64_t(before)<<32)|after,
-        std::max<std::int64_t>(0,xrfg::interface_clock_ns()-entered));
+        110010,source,(std::uint64_t(before)<<32)|after,waited_ns);
     return result;
+}
+
+[[nodiscard]] bool independent_smooth_cpu_active(const SessionState& state) noexcept {
+    // Low Latency is always enforced for single-threaded games (or before
+    // multi-threaded Wait/End split is confirmed), regardless of settings.
+    // Use state.menu_enabled (updated at the apply_embedded_control boundary)
+    // rather than polling live desired settings mid-frame so WaitFrame and
+    // EndFrame agree on which thread owns source pacing.
+    return state.independent_pacing && state.private_runtime &&
+        state.menu_enabled &&
+        state.application_thread_model.load(std::memory_order_acquire) == 2U &&
+        state.independent_pacing_priority.load(std::memory_order_acquire) == 1;
+}
+
+void pace_independent_source_appointment(SessionState& state,
+    std::unique_lock<std::mutex>* held_frame_lock,
+    std::int64_t target, std::int64_t physical, unsigned divisor,
+    bool menu_enabled, bool ofr_enabled, bool paired, bool stereo,
+    bool render_thread = false) {
+    const auto wait_for_source_appointment = [&](std::int64_t appointment) {
+        const auto wait_start = xrfg::interface_clock_ns();
+        if (wait_start >= appointment) return;
+        // Windows condition-variable timeouts can overshoot a short
+        // source wait by an entire headset refresh. Reuse the application
+        // admission timer. Keep the previous frame free to finish.
+        if (held_frame_lock && held_frame_lock->owns_lock()) held_frame_lock->unlock();
+        {
+            std::unique_lock lock(state.presenter_mutex);
+            while (xrfg::interface_clock_ns() < appointment &&
+                   !state.presenter_stop_requested && XR_SUCCEEDED(state.presenter_failure))
+                state.wait_source_admission_until_locked(lock, appointment, render_thread);
+        }
+        if (held_frame_lock && !held_frame_lock->owns_lock()) held_frame_lock->lock();
+        if (state.auto_multiplier_active.load(std::memory_order_relaxed)) {
+            const auto waited = std::max<std::int64_t>(0, xrfg::interface_clock_ns() - wait_start);
+            state.auto_frame_pacing_wait_ns.fetch_add(waited, std::memory_order_relaxed);
+        }
+    };
+    // Sample backlog at the production appointment, not while the normal
+    // rate limit is still allowing the previous batch to finish.
+    wait_for_source_appointment(target);
+    const auto load = state.private_runtime->independent_load();
+    const bool recover_aer = ofr_enabled &&
+        state.ofr_delivery.load(std::memory_order_relaxed) != 0;
+    if (menu_enabled && (!ofr_enabled || recover_aer) &&
+        divisor >= 1 && divisor <= 4 && temporal_generation_requested()) {
+        const auto observed = xrfg::interface_clock_ns();
+        std::int64_t prev_cushion{}, step{}, cushion{};
+        {
+            std::scoped_lock pacing_lock(state.independent_source_pacing_mutex);
+            const auto wait_slew = std::clamp<std::int64_t>(
+                state.private_runtime->consume_wait_boundary_slew_ns(), 0, physical);
+            if (wait_slew > 0) {
+                if (paired || stereo) target = std::max(target, observed);
+                state.independent_source_clock.postpone(wait_slew);
+                target += wait_slew;
+            }
+            prev_cushion = state.independent_source_phase.cushion();
+            step = state.independent_source_phase.observe(observed, physical, divisor,
+                // Split AER counts only completed FIFO entries. Its native
+                // consumer may already own the peer: one remaining ready head
+                // can recover clear excess age, then a hysteresis band stops
+                // chasing normal copy/physical-slot jitter after settling.
+                xrfg::independent_phase_ready_count(recover_aer || stereo, load.pending, load.prepared),
+                load.ready_residence, load.delivered, load.expired, load.idle, recover_aer,
+                (paired || stereo) ? &load.pair_head : nullptr, stereo, load.starved, load.pending);
+            cushion = state.independent_source_phase.cushion();
+            state.independent_source_cushion.store(cushion, std::memory_order_relaxed);
+            if (step > 0) {
+                // Admission can finish after the planned appointment. Apply
+                // only the earned correction here and to the next appointment.
+                if (paired || stereo) target = std::max(target, observed);
+                state.independent_source_clock.postpone(step);
+                target += step;
+            } else if (step < 0) {
+                state.independent_source_clock.advance(-step, observed);
+            }
+        }
+        if (stereo) xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
+            113502, (std::uint64_t(load.pending) << 32) | std::uint64_t(load.prepared), load.ready_residence,
+            step > 0 ? static_cast<std::uint64_t>(step) : 0ULL);
+        if (step > 0) {
+            auto& logger = xrfg::bridge_flight_logger();
+            if (paired && load.pair_head.binding_wait >= 0) {
+                logger.event(xrfg::BridgeFlightOperation::presenter_transition, 113510,
+                    step, load.pair_head.binding_wait, load.pair_head.entered);
+                const auto& head = load.pair_head;
+                logger.event(xrfg::BridgeFlightOperation::presenter_transition, 113511,
+                    step, std::max<std::int64_t>(0, head.entered - head.copy_queued),
+                    head.source_due > 0 ? std::max<std::int64_t>(0, head.entered - head.source_due) : 0);
+            } else if (paired) logger.event(xrfg::BridgeFlightOperation::presenter_transition,
+                113501, step, load.pair_head.entered - load.pair_head.ready, load.pair_head.entered);
+            else logger.event(xrfg::BridgeFlightOperation::presenter_transition,
+                113500, step, load.ready_residence, load.prepared);
+        } else if (step < 0 || cushion != prev_cushion) {
+            const auto advance = step < 0 ? -step : 0;
+            xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
+                113512, static_cast<std::uint64_t>(advance), static_cast<std::uint64_t>(cushion), load.starved);
+        }
+    } else {
+        std::scoped_lock pacing_lock(state.independent_source_pacing_mutex);
+        static_cast<void>(state.private_runtime->consume_wait_boundary_slew_ns());
+        state.independent_source_phase.reset();
+        state.independent_source_cushion.store(0, std::memory_order_relaxed);
+    }
+    unsigned work = static_cast<unsigned>(load.pending);
+    {
+        std::scoped_lock lock(state.presenter_mutex);
+        work += static_cast<unsigned>(state.independent_outputs.size() + state.independent_sources.size() * divisor);
+        if (state.synthesis_busy) work += divisor;
+    }
+    // Source ceiling only. Missed output deadlines are discarded downstream;
+    // generation never waits to preserve an obsolete output sequence.
+    const std::int64_t recovery = 0;
+    xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition, 98811, work, recovery, load.reserve);
+    wait_for_source_appointment(target);
+    xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition, 98611, target, divisor, physical);
 }
 
 XrResult layer_wait_frame_impl(
@@ -8063,9 +8944,10 @@ XrResult layer_wait_frame_impl(
     observe_application_frame_thread(*state, false);
     seal_outlaws_initialization(*state);
     initialize_late_luke_context(state);
-    if(state->private_runtime)state->private_runtime->set_clean_bypass(private_clean_presentation(*state));
+    const bool clean_bypass = state->private_runtime && private_clean_presentation(*state);
+    if(state->private_runtime)state->private_runtime->set_clean_bypass(clean_bypass);
     XrResult result = XR_SUCCESS;
-    if(state->independent_pacing && state->private_runtime) {
+    if(state->independent_pacing && state->private_runtime && !clean_bypass) {
         XrFrameState seed{XR_TYPE_FRAME_STATE};
         const auto seeded=state->private_runtime->predict_frame(&seed);
         if(XR_FAILED(seeded))return seeded;
@@ -8075,78 +8957,39 @@ XrResult layer_wait_frame_impl(
             !state->independent_aer_double_unavailable;
         const auto divisor=!state->menu_enabled?1U:state->nvidia_options.ofr
             ? (state->ofr_delivery.load()==2?2U:1U)*(aer_double?2U:1U)
-            : native_frame_multiplier(*state);
-        const auto now=xrfg::interface_clock_ns();
-        auto target=state->independent_source_clock.claim(now,physical,divisor);
+            : active_frame_multiplier(*state);
+        const bool smooth_cpu=independent_smooth_cpu_active(*state);
         // End owns a previously admitted source. It must be able to transfer
         // that credit to generation while the next pipelined Wait is full.
+        const auto source_cushion=state->independent_source_cushion.load(std::memory_order_relaxed);
         frame_call_lock.unlock();
-        const auto admitted=wait_for_independent_source_budget(*state,divisor,&source_credit,state);
+        const auto admitted=wait_for_independent_source_budget(*state,divisor,&source_credit,state,source_cushion);
         frame_call_lock.lock();
         if(XR_FAILED(admitted))return admitted;
-        const auto wait_for_source_appointment = [&](std::int64_t appointment) {
-            if (xrfg::interface_clock_ns() >= appointment) return;
-            // Windows condition-variable timeouts can overshoot a short
-            // source wait by an entire headset refresh. Reuse the application
-            // admission timer. Keep the previous frame free to finish.
-            frame_call_lock.unlock();
+        if(!continuous_presenter_active(state)) {
+            std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+            static_cast<void>(state->private_runtime->consume_wait_boundary_slew_ns());
+            state->independent_source_clock.reset();
+            state->independent_source_phase.reset();
+            state->independent_source_cushion.store(0, std::memory_order_relaxed);
+        } else if(!smooth_cpu) {
+            std::int64_t target=0;
             {
-                std::unique_lock lock(state->presenter_mutex);
-                while (xrfg::interface_clock_ns() < appointment)
-                    state->wait_source_admission_until_locked(lock, appointment);
+                const auto now=xrfg::interface_clock_ns();
+                std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+                target=state->independent_source_clock.claim(now,physical,divisor);
             }
-            frame_call_lock.lock();
-        };
-        // Sample backlog at the production appointment, not while the normal
-        // rate limit is still allowing the previous batch to finish.
-        wait_for_source_appointment(target);
-        const auto load=state->private_runtime->independent_load();
-        const bool recover_aer=state->nvidia_options.ofr &&
-            state->ofr_delivery.load(std::memory_order_relaxed)!=0;
-        if(state->menu_enabled && (!state->nvidia_options.ofr || recover_aer) &&
-            divisor>=1 && divisor<=4 && temporal_generation_requested()) {
-            const auto observed=xrfg::interface_clock_ns();
-            const bool paired=independent_osr_optical_pair(*state);
-            const bool stereo=independent_stereo_recovery(*state);
-            const auto step=state->independent_source_phase.observe(observed,physical,divisor,
-                // Split AER counts only completed FIFO entries. Its native
-                // consumer may already own the peer: one remaining ready head
-                // can recover clear excess age, then a hysteresis band stops
-                // chasing normal copy/physical-slot jitter after settling.
-                xrfg::independent_phase_ready_count(recover_aer || stereo,load.pending,load.prepared),
-                load.ready_residence,load.delivered,load.expired,load.idle,recover_aer,
-                (paired || stereo)?&load.pair_head:nullptr,stereo);
-            if(stereo)xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
-                113502,(std::uint64_t(load.pending)<<32)|std::uint64_t(load.prepared),load.ready_residence,step);
-            if(step>0) {
-                // Admission can finish after the planned appointment. Apply
-                // only the earned correction here and to the next appointment.
-                if(paired || stereo)target=std::max(target,observed);
-                state->independent_source_clock.postpone(step);target+=step;
-                auto& logger=xrfg::bridge_flight_logger();
-                if(paired && load.pair_head.binding_wait>=0) {
-                    logger.event(xrfg::BridgeFlightOperation::presenter_transition,113510,
-                        step,load.pair_head.binding_wait,load.pair_head.entered);
-                    const auto& head=load.pair_head;
-                    logger.event(xrfg::BridgeFlightOperation::presenter_transition,113511,
-                        step,std::max<std::int64_t>(0,head.entered-head.copy_queued),
-                        head.source_due>0?std::max<std::int64_t>(0,head.entered-head.source_due):0);
-                } else if(paired)logger.event(xrfg::BridgeFlightOperation::presenter_transition,
-                    113501,step,load.pair_head.entered-load.pair_head.ready,load.pair_head.entered);
-                else logger.event(xrfg::BridgeFlightOperation::presenter_transition,
-                    113500,step,load.ready_residence,load.prepared);
-            }
-        } else state->independent_source_phase.reset();
-        unsigned work=static_cast<unsigned>(load.pending);
-        {std::scoped_lock lock(state->presenter_mutex);
-         work+=static_cast<unsigned>(state->independent_outputs.size()+state->independent_sources.size()*divisor);
-         if(state->synthesis_busy)work+=divisor;}
-        // Source ceiling only. Missed output deadlines are discarded downstream;
-        // generation never waits to preserve an obsolete output sequence.
-        const std::int64_t recovery=0;
-        xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,98811,work,recovery,load.reserve);
-        wait_for_source_appointment(target);
-        xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,98611,target,divisor,physical);
+            pace_independent_source_appointment(*state,&frame_call_lock,target,physical,divisor,
+                state->menu_enabled,state->nvidia_options.ofr,
+                independent_osr_optical_pair(*state),independent_stereo_recovery(*state));
+        }
+    } else if(state->independent_pacing && clean_bypass) {
+        std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+        if (state->private_runtime)
+            static_cast<void>(state->private_runtime->consume_wait_boundary_slew_ns());
+        state->independent_source_clock = {};
+        state->independent_source_phase.reset();
+        state->independent_source_cushion.store(0, std::memory_order_relaxed);
     }
     const bool use_continuous_presenter = continuous_presenter_active(state);
     const bool adaptive_nvidia_presenter = use_continuous_presenter &&
@@ -8192,8 +9035,11 @@ XrResult layer_wait_frame_impl(
             for(;;) {
                 if(state->presenter_stop_requested || XR_FAILED(state->presenter_failure)) {
                     const auto failure=state->presenter_failure;
+                    const bool demoting=state->presenter_demoting;
                     lock.unlock();frame_call_lock.lock();
-                    return XR_FAILED(failure)?failure:XR_ERROR_SESSION_NOT_RUNNING;
+                    if(XR_FAILED(failure))return failure;
+                    if(demoting)break;
+                    return XR_ERROR_SESSION_NOT_RUNNING;
                 }
                 if(!state->three_slot_director)break;
                 const auto at=xrfg::NativeBatchAdmission::now();
@@ -9519,8 +10365,18 @@ XrResult layer_wait_swapchain_image_impl(
 // once at startup is also available when EndFrame first identifies it.
 [[nodiscard]] HRESULT capture_composition_image(
     const std::shared_ptr<SwapchainState>& state, std::uint32_t index) {
-    if (state->frame_generation && !state->composition_referenced && state->composition_capture)
-        state->composition_capture->valid = false;
+    if (state->frame_generation && !state->composition_referenced && state->composition_capture) {
+        auto& capture = *state->composition_capture;
+        capture.valid = false;
+        const bool no_outputs = !capture.public_output &&
+            std::none_of(capture.outputs.begin(), capture.outputs.end(),
+                [](const auto& slot) { return static_cast<bool>(slot); });
+        const bool d11_done = !capture.fence || capture.fence->GetCompletedValue() >= capture.fence_value;
+        const bool d12_done = !capture.fence12 || capture.fence12->GetCompletedValue() >= capture.fence_value;
+        if (no_outputs && d11_done && d12_done) {
+            state->composition_capture.reset();
+        }
+    }
     if ((state->session->graphics_binding != SessionGraphicsBinding::d3d11 &&
          state->session->graphics_binding != SessionGraphicsBinding::d3d12) ||
         (state->frame_generation && !state->composition_referenced) ||
@@ -9632,26 +10488,50 @@ XrResult release_swapchain_image_locked(
     std::shared_ptr<xrfg::D3D11BridgeSwapchain> bridge;
     std::shared_ptr<xrfg::VulkanBridgeSwapchain> vulkan_bridge;
     std::shared_ptr<xrfg::D3D11D3D12SwapchainInterop> d3d11_interop;
+    bool has_frame_generation = false;
+    bool is_panel_source = false;
+    unsigned layer_roles = 0;
     {
         std::scoped_lock lock(state->mutex);
         bridge = state->bridge;
         vulkan_bridge = state->vulkan_bridge;
+        is_panel_source = state->panel_source.load(std::memory_order_acquire);
+        layer_roles = state->diagnostic_layer_roles;
         if (state->ownership_tracking_valid && state->waited_count > 0 &&
             !state->acquired_indices.empty()) {
             candidate_index = state->acquired_indices.front();
             history = state->d3d12_history;
             if (state->frame_generation) {
+                has_frame_generation = true;
                 d3d11_interop = state->frame_generation->d3d11_interop;
             }
         }
     }
+
+    const bool skip_bridge_runtime_copy =
+        bridge != nullptr &&
+        history != nullptr &&
+        has_frame_generation &&
+        state->session->private_runtime != nullptr &&
+        state->session->menu_enabled.load(std::memory_order_acquire) &&
+        continuous_presenter_active(state->session) &&
+        temporal_generation_requested() &&
+        !state->session->manual_control.stop_requested() &&
+        !state->session->pressure_resources_active.load(std::memory_order_acquire) &&
+        state->projection_history_needed.load(std::memory_order_acquire) &&
+        !state->session->luke_afw_enabled &&
+        !state->session->afw_only &&
+        !is_panel_source &&
+        (layer_roles & 3U) != 2U &&
+        (state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+        (state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0;
 
     // Bridged: the application's rendering goes to the runtime's image now,
     // whatever generation does with it afterwards. A failed copy is logged
     // and the release still goes down, so the runtime shows its last content
     // rather than the session failing.
     if (bridge && candidate_index) {
-        const HRESULT copy_result = bridge->release(*candidate_index);
+        const HRESULT copy_result = bridge->release(*candidate_index, !skip_bridge_runtime_copy);
         if (SUCCEEDED(copy_result) && state->session->luke_afw_enabled &&
             (state->create_info.usageFlags&XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
             !(state->create_info.usageFlags&XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
@@ -9781,7 +10661,7 @@ XrResult release_swapchain_image_locked(
                               std::memory_order_relaxed) : 0,
                     released_eye_identity(*state->session, *state),
                     revisited_at_end && release_bound_guides && (eye == 0 || eye == 1) &&
-                        !state->session->uevr_osr_active.load(std::memory_order_acquire));
+                        !session_afr_osr_active(*state->session));
             };
             if ((d3d11_interop || bridge) && xrfg::d3d11_guides_claimed(application_d3d11_device)) {
                 // Resolve this actual eye texture. The returned one-eye set is
@@ -9794,6 +10674,12 @@ XrResult release_swapchain_image_locked(
                     pending_motion_vectors = xrfg::resolve_d3d11_dlss_guides(
                         state->enumerated_d3d11_images[*candidate_index].Get(),
                         state->session->d3d12_queue.Get());
+                const int proj_eye = state->session->luke_afw_enabled ? -1 :
+                    state->projection_eye.load(std::memory_order_relaxed);
+                if (pending_motion_vectors && pending_motion_vectors->eye_count == 1 &&
+                    pending_motion_vectors->eyes[0] && (proj_eye == 0 || proj_eye == 1)) {
+                    xrfg::foveated::report_stream_eye_exact(pending_motion_vectors->eyes[0]->stream, proj_eye);
+                }
                 // No receipt reached the image: the game copied each eye's
                 // DLSS output into its half of one side-by-side image (Ready
                 // or Not with VRO), and only whole-resource copies carry a
@@ -9804,7 +10690,16 @@ XrResult release_swapchain_image_locked(
                 if (!receipt && *candidate_index < state->enumerated_d3d12_images.size() &&
                     state->enumerated_d3d12_images[*candidate_index]->GetDesc().DepthOrArraySize == 1) {
                     auto side_by_side = resolve_by_size(false);
-                    if (side_by_side && side_by_side->eye_count == xrfg::kDlssMotionVectorEyeCount)
+                    const int half_view = state->projection_half_view.load(std::memory_order_relaxed);
+                    const bool matched_half_view = (half_view == 0 || half_view == 1) &&
+                        side_by_side && side_by_side->eye_count == 1 &&
+                        side_by_side->eyes[0] &&
+                        side_by_side->eyes[0]->output_width * 2U == state->create_info.width;
+                    const bool matched_foveated_eye = side_by_side &&
+                        side_by_side->foveated_packed_match &&
+                        side_by_side->eye_count == 1 && side_by_side->eyes[0];
+                    if (side_by_side && (side_by_side->eye_count == xrfg::kDlssMotionVectorEyeCount ||
+                        matched_half_view || matched_foveated_eye))
                         pending_motion_vectors = std::move(side_by_side);
                 }
                 // Record 811: result 0 by receipt, 2 by size, 1 none; c the
@@ -9944,7 +10839,34 @@ XrResult release_swapchain_image_locked(
                     *candidate_index,
                     0);
             }
+            bool post_tonemap_applied = false;
             if (SUCCEEDED(capture_result)) {
+                if (xrfg::neural_rendering::post_tonemap_active() && !guide_free_layer &&
+                    state->session->d3d12_device && state->session->d3d12_queue &&
+                    (state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
+                    !(state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+                    !(state->create_info.createFlags & XR_SWAPCHAIN_CREATE_PROTECTED_CONTENT_BIT) &&
+                    state->create_info.width >= 512 && state->create_info.height >= 512) {
+                    ID3D12Resource* nr_target = nullptr;
+                    D3D12_RESOURCE_STATES nr_target_state = D3D12_RESOURCE_STATE_COMMON;
+                    if (interop_prepared && d3d11_interop &&
+                        *candidate_index < d3d11_interop->source_images().size()) {
+                        nr_target = d3d11_interop->source_images()[*candidate_index];
+                        nr_target_state = D3D12_RESOURCE_STATE_COMMON;
+                    } else if (*candidate_index < state->enumerated_d3d12_images.size()) {
+                        nr_target = state->enumerated_d3d12_images[*candidate_index].Get();
+                        nr_target_state = bridge
+                            ? D3D12_RESOURCE_STATE_COMMON
+                            : D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    }
+                    if (nr_target) {
+                        post_tonemap_applied = run_post_tonemap_for_swapchain(
+                            state, nr_target, nr_target_state, pending_motion_vectors, release_publication);
+                        if (post_tonemap_applied && bridge && !skip_bridge_runtime_copy) {
+                            static_cast<void>(bridge->copy_to_runtime(*candidate_index));
+                        }
+                    }
+                }
                 xrfg::TwoFrameImageInfo diagnostic_image{};
                 const bool capture_image = xrfg::two_frame_capture_active();
                 if (capture_image) {
@@ -9975,6 +10897,9 @@ XrResult release_swapchain_image_locked(
                     handle_value(state->handle),
                     *candidate_index,
                     1);
+                if (SUCCEEDED(finish_result) && post_tonemap_applied) {
+                    static_cast<void>(d3d11_interop->write_back_source(*candidate_index));
+                }
                 if (SUCCEEDED(capture_result)) capture_result = finish_result;
             }
             if (SUCCEEDED(capture_result)) {
@@ -9982,6 +10907,22 @@ XrResult release_swapchain_image_locked(
             } else if (ticket.serial != 0) {
                 history->discard(ticket);
             }
+        }
+    } else if (candidate_index && !history && xrfg::neural_rendering::post_tonemap_active() &&
+               state->session->d3d12_device && state->session->d3d12_queue &&
+               *candidate_index < state->enumerated_d3d12_images.size() &&
+               !state->panel_source && (state->diagnostic_layer_roles & 3U) != 2U &&
+               (state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
+               !(state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+               !(state->create_info.createFlags & XR_SWAPCHAIN_CREATE_PROTECTED_CONTENT_BIT) &&
+               state->create_info.width >= 512 && state->create_info.height >= 512) {
+        if (!gpu_lock.owns_lock()) gpu_lock = std::unique_lock<std::mutex>(state->session->gpu_mutex);
+        ID3D12Resource* const nr_target = state->enumerated_d3d12_images[*candidate_index].Get();
+        const D3D12_RESOURCE_STATES nr_target_state = bridge
+            ? D3D12_RESOURCE_STATE_COMMON
+            : D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (run_post_tonemap_for_swapchain(state, nr_target, nr_target_state, nullptr, release_publication) && bridge) {
+            static_cast<void>(bridge->copy_to_runtime(*candidate_index));
         }
     }
 
@@ -10044,6 +10985,12 @@ XrResult release_swapchain_image_locked(
         state->composition_capture->valid = XR_SUCCEEDED(result) && composition_result == S_OK;
     if (XR_SUCCEEDED(result)) {
         bool commit_capture = false;
+        int foveated_released_eye = -1;
+        const bool internal_osr_release =
+            uevr_afr_inside(*state->session) || ref_afr_inside(*state->session);
+        const bool known_afr_release = !internal_osr_release &&
+            ((state->session->uevr_afr && uevr_reports_aer()) ||
+             (state->session->ref_afr && ref_reports_aer()));
         {
             std::scoped_lock lock(state->mutex);
             if (state->ownership_tracking_valid && state->waited_count > 0 &&
@@ -10058,6 +11005,10 @@ XrResult release_swapchain_image_locked(
                 state->luke_released_identity = state->session->luke_fresh_only ? luke_identity : std::nullopt;
                 if (state->session->luke_fresh_only) state->luke_captured_source = luke_identity;
                 state->luke_released_duplicate = false;
+                const int released_eye_hint = state->projection_eye.load(std::memory_order_relaxed);
+                if (!internal_osr_release && (released_eye_hint == 0 || released_eye_hint == 1)) {
+                    foveated_released_eye = released_eye_hint;
+                }
                 commit_capture = pending_capture &&
                                  pending_capture->source_index == released_index;
             } else if (state->ownership_tracking_valid) {
@@ -10071,6 +11022,9 @@ XrResult release_swapchain_image_locked(
                 state->luke_released_identity.reset();
                 state->luke_released_duplicate = false;
             }
+        }
+        if (foveated_released_eye == 0 || foveated_released_eye == 1) {
+            xrfg::foveated::note_swapchain_eye_release(foveated_released_eye, known_afr_release);
         }
 
         if (pending_capture && history) {
@@ -10089,6 +11043,14 @@ XrResult release_swapchain_image_locked(
                 state->last_released_motion_vectors = pending_motion_vectors;
                 state->release_publication = release_publication;
                 const int released_eye = state->projection_eye.load(std::memory_order_relaxed);
+                if (released_eye == 0 || released_eye == 1) {
+                    if (pending_motion_vectors && pending_motion_vectors->eye_identity_exact &&
+                        !pending_motion_vectors->alternate &&
+                        pending_motion_vectors->eye_count == 1 &&
+                        pending_motion_vectors->eyes[0] && pending_motion_vectors->eyes[0]->stream) {
+                        xrfg::foveated::report_stream_eye_exact(pending_motion_vectors->eyes[0]->stream, released_eye);
+                    }
+                }
                 if (release_bound_guides && (released_eye == 0 || released_eye == 1))
                     state->session->eye_release_publication[released_eye].store(
                         release_publication, std::memory_order_relaxed);
@@ -10581,6 +11543,11 @@ void report_native_frame_content(SessionState* state, const GeneratedFrameEndInf
         }
         break;
     }
+    if (status == GS::multi_frame_unsupported &&
+        state->frame_generation_mode == xrfg::D3D12FrameGenerationMode::native_dlss &&
+        state->native_dlss_generated_frames > 1) {
+        state->native_dlss_generated_frames = 1;
+    }
     state->generation_status=status;
     state->interface_provider_error=provider_error;
 }
@@ -10666,6 +11633,9 @@ struct SynthesisJob {
     bool recovery_source_queued{},recovery_source_overlap_only{};
     bool pair{};
     bool triple{},quad{};
+    unsigned effective_multiplier{2};
+    bool auto_synth_uncontended{};
+    std::int64_t auto_synth_submitted_ns{};
     bool deferred_real{}; // native optical compute precedes output-slot admission
     float fraction{0.5F},extra_fraction{2.0F/3.0F},third_fraction{.75F};
 };
@@ -11885,7 +12855,7 @@ void continuous_presenter_main(
 // and never emits empty frames just to keep a counter moving.
 [[nodiscard]] HRESULT wait_recoverable_private_fence(
     const std::shared_ptr<SessionState>& state,ID3D12Fence* fence,std::uint64_t value,
-    bool& delayed) noexcept;
+    bool& delayed,bool initial_wait_elapsed=false) noexcept;
 
 void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexcept {
     try {
@@ -12211,7 +13181,8 @@ void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexce
                         state->private_runtime->set_next_independent_deadline(owned?owned->independent_due_ns:0,
                             owned && owned->independent_phase_head && synthetic && !repeat_held,
                             owned?owned->independent_recovery:xrfg::IndependentRecoveryTiming{},
-                            owned && !repeat_held ? owned->independent_d11_copy : xrfg::IndependentD3D11Copy::synchronous);
+                            owned && !repeat_held ? owned->independent_d11_copy : xrfg::IndependentD3D11Copy::synchronous,
+                            owned && !repeat_held ? (selected ? selected->source_sequence : borrowed ? borrowed->pair_sequence : 0ULL) : 0ULL);
                     if(!repeat_held) report_native_frame_content(state.get(),owned);
                     if(optical_source_admission(*state))native_handover_ready=std::chrono::steady_clock::now();
                     if(!state->private_runtime && !repeat_held && owned && owned->batch_admission_credit) {
@@ -12369,7 +13340,7 @@ void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexce
     bool preserve_virtual_timeline) noexcept {
     try {
         if (presenter_forbidden(*state) || djules_inline_runtime(*state)) return false;
-        std::scoped_lock lock(state->presenter_mutex);
+        std::unique_lock lock(state->presenter_mutex);
         if (state->presenter_active) {
             return true;
         }
@@ -12456,6 +13427,8 @@ void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexce
         state->presenter_schedule_valid = false;
         state->presenter_display_period = 0;
         state->presenter_stop_requested = false;
+        if(state->smooth_cpu_pace_event) ResetEvent(state->smooth_cpu_pace_event);
+        state->presenter_demoting = false;
         state->presenter_active = true;
         if (ordinary_djules_route(*state) && state->vdxr_legacy)
             xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
@@ -12477,6 +13450,15 @@ void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexce
         } else {
             state->presenter_thread = std::thread(continuous_presenter_main, state);
         }
+        lock.unlock();
+        {
+            std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+            if (state->private_runtime)
+                static_cast<void>(state->private_runtime->consume_wait_boundary_slew_ns());
+            state->independent_source_clock.reset();
+            state->independent_source_phase.reset();
+            state->independent_source_cushion.store(0, std::memory_order_relaxed);
+        }
         return true;
     } catch (...) {
         {
@@ -12495,7 +13477,8 @@ void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexce
 }
 
 void stop_continuous_presenter(
-    const std::shared_ptr<SessionState>& state) noexcept {
+    const std::shared_ptr<SessionState>& state,
+    bool session_ending) noexcept {
     if (!state) {
         return;
     }
@@ -12503,6 +13486,9 @@ void stop_continuous_presenter(
         {
             std::unique_lock lock(state->presenter_mutex);
             if (!state->presenter_active) {
+                if (session_ending) {
+                    state->presenter_demoting = false;
+                }
                 return;
             }
             // Let a submission the application already handed over reach the
@@ -12515,6 +13501,7 @@ void stop_continuous_presenter(
                     return state->outstanding_presenter_submissions == 0 ||
                            XR_FAILED(state->presenter_failure);
                 }));
+            state->presenter_demoting = !session_ending;
             state->presenter_stop_requested = true;
             state->wake_source_admission_locked();
         }
@@ -12539,6 +13526,14 @@ void stop_continuous_presenter(
             state->presenter_frame_state_valid = false;
             state->presenter_last_frame.reset();
             state->presenter_pending_current_pair_sequence = 0;
+        }
+        {
+            std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+            if (state->private_runtime)
+                static_cast<void>(state->private_runtime->consume_wait_boundary_slew_ns());
+            state->independent_source_clock.reset();
+            state->independent_source_phase.reset();
+            state->independent_source_cushion.store(0, std::memory_order_relaxed);
         }
         state->presenter_condition.notify_all();
     } catch (...) {
@@ -12951,6 +13946,90 @@ enqueue_presenter_submission(
            right.imageRect.offset.y < left_bottom;
 }
 
+// Lightweight FG-off eye tagging so per-eye swapchain releases keep feeding
+// StreamEyeRegistry for Foveated DLSS even when generation bypasses projection mapping.
+void note_projection_eyes_direct(const XrFrameEndInfo* end_info) noexcept {
+    if (!end_info || !end_info->layers) return;
+    for (std::uint32_t i = 0; i < end_info->layerCount; ++i) {
+        const auto* base = end_info->layers[i];
+        if (!base || base->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
+        const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(base);
+        if (proj->viewCount != 2 || !proj->views) continue;
+        const XrSwapchain s0 = proj->views[0].subImage.swapchain;
+        const XrSwapchain s1 = proj->views[1].subImage.swapchain;
+        if (s0 == XR_NULL_HANDLE || s1 == XR_NULL_HANDLE || s0 == s1) continue;
+        for (int eye = 0; eye < 2; ++eye) {
+            if (const auto sc = find_swapchain(proj->views[eye].subImage.swapchain)) {
+                if (sc->create_info.arraySize == 1) {
+                    sc->projection_eye.store(eye, std::memory_order_relaxed);
+                }
+            }
+        }
+        break;
+    }
+}
+
+// Push the application's authoritative OpenXR projection subImage.imageRect and
+// eye-texture dimensions to XR_APILAYER_OFXR_foveated whenever they change so
+// cropped swapchains (e.g. UEVR symmetric oversized render targets) map FOV/gaze
+// UVs accurately regardless of API layer order or SteamVR private_runtime.
+void push_foveated_projection_subimages(const XrFrameEndInfo* end_info) noexcept {
+    if (!end_info || !end_info->layers) return;
+    for (std::uint32_t i = 0; i < end_info->layerCount; ++i) {
+        const auto* base = end_info->layers[i];
+        if (!base || base->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
+        const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(base);
+        if (proj->viewCount < 2 || !proj->views) continue;
+        const auto& sub0 = proj->views[0].subImage;
+        const auto& sub1 = proj->views[1].subImage;
+        const auto sc0 = find_swapchain(sub0.swapchain);
+        const auto sc1 = find_swapchain(sub1.swapchain);
+        if (!sc0 || !sc1) break;
+        const std::uint32_t sw0 = sc0->create_info.width;
+        const std::uint32_t sh0 = sc0->create_info.height;
+        const std::uint32_t sw1 = sc1->create_info.width;
+        const std::uint32_t sh1 = sc1->create_info.height;
+        if (sw0 < 64u || sh0 < 64u || sw1 < 64u || sh1 < 64u) break;
+        const bool same_sc = (sub0.swapchain == sub1.swapchain) && (sub0.imageArrayIndex == sub1.imageArrayIndex);
+        const std::uint32_t half_w = sw0 / 2u;
+        const bool sbs = xrfg::foveated::is_sbs_projection_subimages(
+            same_sc, sw0,
+            sub0.imageRect.offset.x, sub0.imageRect.extent.width,
+            sub1.imageRect.offset.x, sub1.imageRect.extent.width);
+        const std::uint32_t eye0_w = sbs ? half_w : sw0;
+        const std::uint32_t eye1_w = sbs ? half_w : sw1;
+        const std::uint32_t eye1_ox = sbs ? half_w : 0u;
+        const std::array<std::int64_t, 16> key{
+            static_cast<std::int64_t>(handle_value(sub0.swapchain)),
+            static_cast<std::int64_t>(handle_value(sub1.swapchain)),
+            sub0.imageRect.offset.x, sub0.imageRect.offset.y,
+            sub0.imageRect.extent.width, sub0.imageRect.extent.height,
+            static_cast<std::int64_t>(eye0_w), static_cast<std::int64_t>(sh0), 0,
+            sub1.imageRect.offset.x, sub1.imageRect.offset.y,
+            sub1.imageRect.extent.width, sub1.imageRect.extent.height,
+            static_cast<std::int64_t>(eye1_w), static_cast<std::int64_t>(sh1),
+            static_cast<std::int64_t>(eye1_ox)};
+        static std::mutex cache_mutex;
+        static std::array<std::int64_t, 16> last_key{};
+        static bool has_last{};
+        {
+            std::scoped_lock lock(cache_mutex);
+            if (has_last && last_key == key) break;
+            last_key = key;
+            has_last = true;
+        }
+        xrfg::foveated::update_projection_subimage(
+            0, sub0.imageRect.offset.x, sub0.imageRect.offset.y,
+            sub0.imageRect.extent.width, sub0.imageRect.extent.height,
+            eye0_w, sh0, 0u, 0u);
+        xrfg::foveated::update_projection_subimage(
+            1, sub1.imageRect.offset.x, sub1.imageRect.offset.y,
+            sub1.imageRect.extent.width, sub1.imageRect.extent.height,
+            eye1_w, sh1, eye1_ox, 0u);
+        break;
+    }
+}
+
 // Records, for each swapchain that holds one eye of a two-view projection
 // alone, which eye it is (SwapchainState::projection_eye).
 void note_projection_eyes(
@@ -12967,6 +14046,7 @@ void note_projection_eyes(
             }
             int eye = -1;
             int half_view = -1;
+            bool is_sbs = false;
             if (mapping.views.size() == 1 && swapchain->create_info.arraySize == 1) {
                 const ProjectionViewReference& view = mapping.views.front();
                 if (view.projection_index < snapshot.layers.size() &&
@@ -12982,7 +14062,24 @@ void note_projection_eyes(
                         (rect.offset.x == 0 || rect.offset.x == rect.extent.width))
                         half_view = rect.offset.x == 0 ? 0 : 1;
                 }
+            } else if (mapping.views.size() == 2 && swapchain->create_info.arraySize == 1) {
+                const ProjectionViewReference& v0 = mapping.views[0];
+                const ProjectionViewReference& v1 = mapping.views[1];
+                if (v0.projection_index == v1.projection_index &&
+                    v0.projection_index < snapshot.layers.size() &&
+                    snapshot.layers[v0.projection_index].views.size() == 2 &&
+                    v0.view_index < 2 && v1.view_index < 2 && v0.view_index != v1.view_index) {
+                    const auto& views = snapshot.layers[v0.projection_index].views;
+                    const auto& sub0 = views[0].subImage;
+                    const auto& sub1 = views[1].subImage;
+                    is_sbs = xrfg::foveated::is_sbs_projection_subimages(
+                        sub0.swapchain == sub1.swapchain && sub0.imageArrayIndex == sub1.imageArrayIndex,
+                        swapchain->create_info.width,
+                        sub0.imageRect.offset.x, sub0.imageRect.extent.width,
+                        sub1.imageRect.offset.x, sub1.imageRect.extent.width);
+                }
             }
+            swapchain->projection_sbs.store(is_sbs, std::memory_order_relaxed);
             swapchain->projection_half_view.store(half_view, std::memory_order_relaxed);
             const int previous =
                 swapchain->projection_eye.exchange(eye, std::memory_order_relaxed);
@@ -13062,7 +14159,8 @@ void refresh_side_by_side_projection_guides(
     // FSR admits camera-proven whole-texel placements only.
     if (!by_size && release != 0) {
         auto placed = xrfg::resolve_view_placed_dlss_guides(
-            session.d3d12_queue.Get(), views, {release, release});
+            session.d3d12_queue.Get(), views, {release, release},
+            hybrid_foveated_inset_only_allowed(session));
         outcome = 1;
         if ((!placed[0] || !placed[1]) && !strict_fsr_release_guides(session)) {
             placed = xrfg::resolve_enlarged_dlss_guides(session.d3d12_queue.Get(), views, release);
@@ -13121,7 +14219,7 @@ void refresh_release_bound_projection_guides(
     // (uevr_afr_osr.inc): the game's evaluations cover only the real eye, and
     // re-resolved from them here the reconstructed eye's guide broke DLSS-G's
     // per-eye history (skip detail 5, r49).
-    if (session.uevr_osr_active.load(std::memory_order_acquire)) return;
+    if (session_afr_osr_active(session)) return;
     std::array<std::shared_ptr<SwapchainState>, 2> chains{};
     const auto reject = [&]() noexcept {
         for (const auto& chain : chains) {
@@ -13187,6 +14285,15 @@ void refresh_release_bound_projection_guides(
                 session.d3d12_queue.Get(), static_cast<int>(eye), releases[eye], releases[1 - eye],
                 released_eye_identity(session, *chains[eye]), tentative) : nullptr;
         };
+        if (chains[0] && chains[1] && chains[0] != chains[1] &&
+            strict_release_eye_identity(session)) {
+            std::scoped_lock lock(chains[0]->mutex, chains[1]->mutex);
+            if (chains[0]->fsr_eye_identity.stream != 0 &&
+                chains[0]->fsr_eye_identity.stream == chains[1]->fsr_eye_identity.stream) {
+                chains[0]->fsr_eye_identity = {};
+                chains[1]->fsr_eye_identity = {};
+            }
+        }
         for (std::size_t eye = 0; eye < chains.size(); ++eye) {
             session.eye_release_publication[eye].store(releases[eye], std::memory_order_relaxed);
             if (!chains[eye]) continue;
@@ -13216,7 +14323,8 @@ void refresh_release_bound_projection_guides(
                     static_cast<std::uint32_t>(rects[eye].extent.height)};
             }
             auto placed = xrfg::resolve_view_placed_dlss_guides(
-                session.d3d12_queue.Get(), views, {releases[0], releases[1]});
+                session.d3d12_queue.Get(), views, {releases[0], releases[1]},
+                hybrid_foveated_inset_only_allowed(session));
             if (placed[0] && placed[1] &&
                 (!strict_fsr_release_guides(session) ||
                     (placed[0]->eyes[0] && placed[1]->eyes[0] &&
@@ -13241,9 +14349,25 @@ void refresh_release_bound_projection_guides(
         // always did.
         for (std::size_t eye = 0; eye < chains.size(); ++eye)
             if (chains[eye] && releases[eye] && !resolved[eye]) resolved[eye] = resolve_eye(eye, false);
+        for (std::size_t eye = 0; eye < resolved.size(); ++eye) {
+            if (resolved[eye] && resolved[eye]->eye_identity_exact &&
+                !resolved[eye]->alternate && resolved[eye]->eye_count == 1 &&
+                resolved[eye]->eyes[0] && resolved[eye]->eyes[0]->stream) {
+                xrfg::foveated::report_stream_eye_exact(resolved[eye]->eyes[0]->stream, static_cast<int>(eye));
+            }
+        }
         const bool log_placement = by_view &&
             (session.view_placements < 16 || session.view_placements % 512 == 0);
         if (by_view) ++session.view_placements;
+        const bool two_eye_chains = chains[0] && chains[1] && chains[0] != chains[1];
+        const std::uint64_t left_stream =
+            resolved[0] && resolved[0]->eyes[0] ? resolved[0]->eyes[0]->stream : 0;
+        const std::uint64_t right_stream =
+            resolved[1] && resolved[1]->eyes[0] ? resolved[1]->eyes[0]->stream : 0;
+        const bool distinct_eye_streams = !two_eye_chains ||
+            (left_stream != 0 && right_stream != 0 && left_stream != right_stream);
+        const bool duplicate_eye_stream = two_eye_chains &&
+            left_stream != 0 && left_stream == right_stream;
         for (std::size_t eye = 0; eye < chains.size(); ++eye) {
             if (!chains[eye]) continue;
             std::scoped_lock lock(chains[eye]->mutex);
@@ -13261,14 +14385,21 @@ void refresh_release_bound_projection_guides(
                         (eighths(frame.placed_motion_rect[3]) << 48U),
                     frame.publication);
             }
-            if (strict_release_eye_identity(session) && releases[0] && releases[1] &&
-                    guides && guides->eyes[0]) {
-                const auto& guide = *guides->eyes[0];
-                chains[eye]->fsr_eye_identity = {true, guide.stream, guide.epoch};
-                // 752: logical eye, verified stream, reset epoch. Guide
-                // publication remains result751; no additional GPU telemetry.
-                xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
-                    752, eye, guide.stream, guide.epoch);
+            if (strict_release_eye_identity(session) && releases[0] && releases[1]) {
+                if (duplicate_eye_stream) {
+                    // Never pin two separate eye swapchains to the same DLSS stream:
+                    // a transient single-stream collision (e.g. after a DLSS reset)
+                    // would otherwise force one eye onto the other eye's 1-frame-old
+                    // guides permanently.
+                    chains[eye]->fsr_eye_identity = {};
+                } else if (distinct_eye_streams && guides && guides->eyes[0]) {
+                    const auto& guide = *guides->eyes[0];
+                    chains[eye]->fsr_eye_identity = {true, guide.stream, guide.epoch};
+                    // 752: logical eye, verified stream, reset epoch. Guide
+                    // publication remains result751; no additional GPU telemetry.
+                    xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
+                        752, eye, guide.stream, guide.epoch);
+                }
             }
             // 751: eye, release watermark, selected guide publication. Only
             // normal live logging; no GPU timestamps or additional worker.
@@ -14527,8 +15658,18 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
         // Neither the session GPU mutex nor a swapchain call lock is held.
         const bool relock=call_lock && call_lock->owns_lock();
         if(relock)call_lock->unlock();
-        const auto ready=synthesizer->wait_for_previous_submission(
+        HRESULT ready=synthesizer->wait_for_previous_submission(
             kFrameStartSynthesisWaitMilliseconds);
+        if(ready==HRESULT_FROM_WIN32(ERROR_BUSY) && worker &&
+            late_fence_wait_recovery_enabled(*session)) {
+            std::uint64_t pending_value{};
+            const auto pending_fence=synthesizer->pending_submission_fence(&pending_value);
+            if(pending_fence && pending_value) {
+                bool delayed{};
+                ready=wait_recoverable_private_fence(session,pending_fence.Get(),
+                    pending_value,delayed,true);
+            }
+        }
         if(relock)call_lock->lock();
         if(FAILED(ready))return ready;
         std::scoped_lock lock(session->gpu_mutex);result=submit();
@@ -14559,7 +15700,7 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
     std::span<const xrfg::D3D12ReprojectionView> extra_views = {},
     float third_fraction=.75F, std::span<const xrfg::D3D12ReprojectionView> third_views={},
     const PanelInput* panel_input=nullptr,unsigned aer_fresh_mask=3,bool real_copy=false,
-    bool direct_aer_4x=false) noexcept {
+    bool direct_aer_4x=false,unsigned requested_multiplier=0) noexcept {
     PreparedGeneration output{};
     try {
         // AFW's frozen source is transport, never a temporal OFXR prime.
@@ -14684,8 +15825,9 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
 
         const bool aer_direct_quad = direct_aer_4x && generation->direct_extra_outputs &&
             generation->synthetic_runtime_rings >= 6;
-        const bool request_third=request_pair && (rife_frames(*state->session)==4 || aer_direct_quad);
-        const bool request_extra=request_pair && ((djules_triple_active(*state->session) &&
+        const unsigned active_mult = requested_multiplier ? requested_multiplier : native_frame_multiplier(*state->session);
+        const bool request_third=request_pair && ((requested_multiplier ? requested_multiplier>=4U : rife_frames(*state->session)==4U) || aer_direct_quad);
+        const bool request_extra=request_pair && (((requested_multiplier ? requested_multiplier>=3U : djules_triple_active(*state->session)) &&
             (generation->staged_outputs || generation->direct_extra_outputs)) || aer_direct_quad);
         // A private SteamVR route handoff joins the old presenter before inline
         // priming can promote its replacement. Its latched stop request belongs
@@ -14702,7 +15844,7 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
         auto& third_image=generation->synthetic[generation->pooled_native_outputs ? 0 : (synthetic_slot+2)%generation->synthetic_runtime_rings];
         const bool defer_extra_acquire=request_extra && worker_submission && (!panel_input || panel_input->projection) &&
             independent_stereo_recovery(*state->session) &&
-            native_frame_multiplier(*state->session)==3 && state->session->nvidia_options.hybrid &&
+            active_mult==3U && state->session->nvidia_options.hybrid &&
             state->session->optical_flow_backend==xrfg::D3D12OpticalFlowBackend::fidelity_fx &&
             !generation->staged_outputs && !generation->pooled_native_outputs && !generation->d3d11_interop &&
             generation->synthetic_images_per_slot==1 && generation->synthetic_runtime_images_per_ring==1 &&
@@ -14891,7 +16033,7 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
         const auto& endpoint=state->session->private_runtime;
         const bool private_acquire_eligible=worker_submission && state->session->independent_pacing &&
             state->session->graphics_binding==SessionGraphicsBinding::d3d12 &&
-            !state->session->d3d11_bridge && !state->session->vulkan_bridge &&
+            !state->session->vulkan_bridge &&
             !generation->d3d11_interop && !generation->panel_queue && endpoint &&
             endpoint->owns(current_image.handle) && (!request_pair || endpoint->owns(synthetic_image.handle)) &&
             (!request_extra || endpoint->owns(extra_image.handle)) && (!request_third || endpoint->owns(third_image.handle));
@@ -14985,7 +16127,7 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
             // that next application frame rather than being inserted after S.
             const bool stream_optical=worker_submission && request_pair && (!panel_input || panel_input->projection) &&
                 independent_stereo_recovery(*state->session) &&
-                state->session->nvidia_options.hybrid && native_frame_multiplier(*state->session)<=3 &&
+                state->session->nvidia_options.hybrid && active_mult<=3U &&
                 (state->session->optical_flow_backend==xrfg::D3D12OpticalFlowBackend::fidelity_fx ||
                  state->session->optical_flow_backend==xrfg::D3D12OpticalFlowBackend::nvidia) &&
                 !generation->staged_outputs && !generation->d3d11_interop;
@@ -15028,13 +16170,13 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
                                               !xrfg::embedded::snapshot().desired.independent_aer_double,
                                           worker_submission && state->session->independent_pacing &&
                                               state->session->graphics_binding==SessionGraphicsBinding::d3d12 &&
-                                              !state->session->d3d11_bridge && !state->session->vulkan_bridge &&
+                                              !state->session->vulkan_bridge &&
                                               !state->session->luke_afw_enabled &&
                                               !xrfg::embedded::snapshot().desired.independent_aer_double,
                                           worker_submission && independent_stereo_recovery(*state->session) &&
-                                              native_frame_multiplier(*state->session)<=3,
+                                              active_mult<=3U,
                                           worker_submission && independent_stereo_recovery(*state->session) &&
-                                              state->session->nvidia_options.hybrid && native_frame_multiplier(*state->session)<=3,
+                                              state->session->nvidia_options.hybrid && active_mult<=3U,
                                           defer_extra_acquire);
                 } else {
                     submit_result = synthesizer->submit_prime(
@@ -15043,6 +16185,14 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
                                           current_destination_index,
                                           &ticket,
                                           motion_vectors, presentation_transform);
+                    // Auto 1X warm passthrough on guide-based engines (DLSS-G / FSR 3):
+                    // if a menu/loading frame has no DLSS guides yet, fall back to a plain
+                    // copy so the real frame still displays cleanly without erroring.
+                    if (submit_result == DXGI_ERROR_WAS_STILL_DRAWING && requested_multiplier == 1U) {
+                        submit_result = synthesizer->submit_copy(
+                            *capture, current_source_views,
+                            current_destination_index, &ticket, false);
+                    }
                 }
                 if (request_pair && post_afw_input) {
                     xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
@@ -15306,8 +16456,8 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
 [[nodiscard]] float synthetic_interpolation_fraction(
     const std::shared_ptr<SessionState>& state,
     const std::optional<ProjectionSnapshot>& previous_snapshot,
-    const ProjectionSnapshot& current_snapshot, unsigned index=0) noexcept {
-    const unsigned frames=state?native_frame_multiplier(*state):2;
+    const ProjectionSnapshot& current_snapshot, unsigned index=0, unsigned override_frames=0) noexcept {
+    const unsigned frames=override_frames>=2U ? override_frames : (state?native_frame_multiplier(*state):2U);
     const float kFixedMidpoint=float(index+1)/float(frames);
     // Ordinary Independent optical pairs occupy fixed physical output slots
     // across runtimes. Prediction jitter must not move their content midpoint;
@@ -15359,7 +16509,7 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
     const ProjectionSnapshot* extra_camera = nullptr,
     float third_fraction=.75F,const ProjectionSnapshot* third_camera=nullptr,
     std::span<const std::shared_ptr<PanelInput>> frozen_sources={},bool real_copy=false,
-    bool direct_aer_4x=false) noexcept {
+    bool direct_aer_4x=false,unsigned requested_multiplier=0) noexcept {
     PreparedProjectionFrame output{};
     try {
         if (mappings.empty()) {
@@ -15405,7 +16555,7 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
                 target ? std::span<const xrfg::D3D12ReprojectionView>{*target} : std::span<const xrfg::D3D12ReprojectionView>{},
                 extra ? std::span<const xrfg::D3D12ReprojectionView>{*extra} : std::span<const xrfg::D3D12ReprojectionView>{},
                 third_fraction,third?std::span<const xrfg::D3D12ReprojectionView>{*third}:std::span<const xrfg::D3D12ReprojectionView>{},
-                [&]() -> const PanelInput* {for(const auto& input:frozen_sources)if(input->source.swapchain==mapping.application_swapchain)return input.get();return nullptr;}(),snapshot.aer_fresh_mask,real_copy,direct_aer_4x);
+                [&]() -> const PanelInput* {for(const auto& input:frozen_sources)if(input->source.swapchain==mapping.application_swapchain)return input.get();return nullptr;}(),snapshot.aer_fresh_mask,real_copy,direct_aer_4x,requested_multiplier);
             all_expected_kind =
                 all_expected_kind && generation.kind == expected_kind;
             all_anchor_current =
@@ -15439,14 +16589,17 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
     }
 }
 
-// A healthy device can finish late under residency pressure. Retain the exact
-// in-flight transaction while polling; never recycle its outputs at timeout.
+// A healthy device can finish late under residency pressure or >1s game
+// streaming/shader hitches. Retain the exact in-flight transaction while
+// polling stop/failure/device-removal; never recycle outputs at timeout.
 [[nodiscard]] HRESULT wait_recoverable_private_fence(
     const std::shared_ptr<SessionState>& state,ID3D12Fence* fence,std::uint64_t value,
-    bool& delayed) noexcept {
-    HRESULT result=fence && value ? wait_composition_fence(fence,value,
-        kFrameStartSynthesisWaitMilliseconds) : E_INVALIDARG;
-    if(result!=HRESULT_FROM_WIN32(ERROR_BUSY) || !private_completion_recovery_enabled(*state))return result;
+    bool& delayed,bool initial_wait_elapsed) noexcept {
+    HRESULT result=initial_wait_elapsed
+        ? (fence && value ? HRESULT_FROM_WIN32(ERROR_BUSY) : E_INVALIDARG)
+        : (fence && value ? wait_composition_fence(fence,value,
+            kFrameStartSynthesisWaitMilliseconds) : E_INVALIDARG);
+    if(result!=HRESULT_FROM_WIN32(ERROR_BUSY) || !late_fence_wait_recovery_enabled(*state))return result;
     if(!state->d3d12_device)return E_INVALIDARG;
     delayed=true;
     xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
@@ -15462,6 +16615,10 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
          if(state->presenter_stop_requested || XR_FAILED(state->presenter_failure)){result=E_ABORT;break;}}
         const auto removed=state->d3d12_device->GetDeviceRemovedReason();
         if(FAILED(removed)){result=removed;break;}
+        if(state->d3d11_device) {
+            const auto removed11=state->d3d11_device->GetDeviceRemovedReason();
+            if(FAILED(removed11)){result=removed11;break;}
+        }
         const auto waited=WaitForSingleObject(event,20);
         result=waited==WAIT_OBJECT_0 ? S_OK : waited==WAIT_TIMEOUT ? HRESULT_FROM_WIN32(ERROR_BUSY) : E_FAIL;
     } while(result==HRESULT_FROM_WIN32(ERROR_BUSY));
@@ -15469,8 +16626,10 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
     if(SUCCEEDED(result) && fence->GetCompletedValue()==UINT64_MAX)
         result=DXGI_ERROR_DEVICE_REMOVED;
     if(SUCCEEDED(result)) {
-        {std::scoped_lock lock(state->optical_pressure_mutex);
-         state->optical_pressure.delayed(GetTickCount64());}
+        if(optical_pressure_recovery_enabled(*state)) {
+            std::scoped_lock lock(state->optical_pressure_mutex);
+            state->optical_pressure.delayed(GetTickCount64());
+        }
         xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
             98472,value,fence->GetCompletedValue());
     }
@@ -15493,7 +16652,8 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
 [[nodiscard]] bool finish_worker_outputs(
     const std::shared_ptr<SessionState>& state, PreparedProjectionFrame& prepared,
     std::uint64_t source_sequence,bool* delayed_completion=nullptr,std::uint64_t preparation_us=0,
-    bool defer_gpu_completion=false, bool discard_stale=false) noexcept {
+    bool defer_gpu_completion=false, bool discard_stale=false,
+    std::uint64_t* pure_synth_us=nullptr, bool first_already_waited=false) noexcept {
     const bool publish = prepared.kind != PreparedGenerationKind::none;
     bool success = publish || discard_stale;
     for(auto& resource:prepared.resources)if(resource.generation.optical_tail &&
@@ -15502,6 +16662,8 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
         return false;
     std::uint64_t total_completion_us{preparation_us};
     bool observed_work{};
+    std::uint64_t eye_waits[2]{};
+    std::size_t eye_wait_count{};
     for (auto& resource : prepared.resources) {
         auto& g = resource.generation;
         if (!g.worker_generation) continue;
@@ -15516,8 +16678,12 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
         const HRESULT ready = wait_recoverable_private_fence(state,g.worker_fence.Get(),
             g.worker_fence_value,delayed);
         observed_work|=g.worker_fence && g.worker_fence_value;
-        total_completion_us+=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        const auto wait_us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now()-completion_started).count());
+        total_completion_us += wait_us;
+        if (SUCCEEDED(ready) && !resource.panel && eye_wait_count < 2) {
+            eye_waits[eye_wait_count++] = wait_us;
+        }
         if(SUCCEEDED(ready) && optical_pressure_recovery_enabled(*state)) {
             const auto elapsed=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now()-completion_started).count());
@@ -15547,6 +16713,18 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
             return false;
         }
     }
+    if (pure_synth_us && publish && success && !discard_stale &&
+        prepared.kind == PreparedGenerationKind::pair && eye_wait_count == 2) {
+        if (first_already_waited) {
+            // Streamed-first S1 already drained any game GPU tail, so both eyes'
+            // remaining waits measure pure post-S1 tail synthesis (S2/B).
+            *pure_synth_us = eye_waits[0] + eye_waits[1];
+        } else if (eye_waits[1] >= 500) {
+            // Eye 0's fence wait absorbs any remaining game GPU tail; Eye 1 then
+            // measures one uncontended stereo eye of pure synthesis on serialized queues.
+            *pure_synth_us = std::min(eye_waits[0] + eye_waits[1], eye_waits[1] * 2ULL);
+        }
+    }
     if(publish && success && observed_work)observe_private_completion(*state,total_completion_us,prepared.kind==PreparedGenerationKind::pair);
     for (auto& resource : prepared.resources) {
         auto& g = resource.generation;
@@ -15558,8 +16736,10 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
                 auto& synthetic = g.worker_generation->synthetic[g.synthetic_slot];
                 const bool acquired = acquire_and_wait_private_image(state.get(), state->dispatch, current) &&
                     (g.kind != PreparedGenerationKind::pair || acquire_and_wait_private_image(state.get(), state->dispatch, synthetic));
-                const HRESULT ready = acquired && g.worker_fence ? wait_composition_fence(g.worker_fence.Get(),
-                    g.worker_fence_value, kFrameStartSynthesisWaitMilliseconds) : E_FAIL;
+                bool late_delayed{};
+                const HRESULT ready = acquired && g.worker_fence ? wait_recoverable_private_fence(
+                    state, g.worker_fence.Get(), g.worker_fence_value, late_delayed) : E_FAIL;
+                if (late_delayed && delayed_completion) *delayed_completion = true;
                 if (FAILED(ready)) return false; // teardown retains/drains any acquired images
                 targets = xrfg::D3D11PublicationTargets{
                     static_cast<std::uint32_t>(g.current_slot * g.worker_generation->current_images_per_slot + current.acquired_index),
@@ -15926,11 +17106,13 @@ HRESULT publish_independent_aer_first(const std::shared_ptr<SessionState>& state
     auto& v=first.projections[*scene].views[eye];
     v.pose=job->aer_previous->layers[*scene].views[eye].pose;v.fov=job->aer_previous->layers[*scene].views[eye].fov;
     first.synthetic=true;first.interface_stamp.mark_aer_mixed();
+    bool aer_delayed{};
     for(auto& r:prepared.resources) {
         auto& g=r.generation;
-        const auto ready=wait_composition_fence(g.worker_fence.Get(),g.worker_synthetic_fence_value,kFrameStartSynthesisWaitMilliseconds);
+        const auto ready=wait_recoverable_private_fence(state,g.worker_fence.Get(),g.worker_synthetic_fence_value,aer_delayed);
         if(FAILED(ready))return ready;
     }
+    if(aer_delayed)return S_FALSE;
     for(auto& r:prepared.resources) {
         auto& g=r.generation;auto& image=g.worker_generation->synthetic[g.synthetic_slot];
         const auto index=g.synthetic_slot*g.worker_generation->synthetic_runtime_images_per_ring+image.acquired_index;
@@ -15956,7 +17138,7 @@ HRESULT publish_independent_aer_first(const std::shared_ptr<SessionState>& state
 // Keep auxiliary-image transactions on their existing complete-batch path.
 HRESULT publish_independent_optical_first(const std::shared_ptr<SessionState>& state,
     PreparedProjectionFrame& prepared,const std::shared_ptr<SynthesisJob>& job,bool& delayed) {
-    const auto multiplier=native_frame_multiplier(*state);
+    const auto multiplier=job->effective_multiplier;
     if(!independent_stereo_recovery(*state) || (multiplier!=2 && multiplier!=3) ||
        job->triple!=(multiplier==3) || !job->pair || job->quad || job->first_published || !job->metadata ||
        !job->metadata->composition_images.empty() || prepared.kind!=PreparedGenerationKind::pair ||
@@ -16134,6 +17316,19 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
             const auto prepare_token = xrfg::bridge_flight_logger().begin(
                 xrfg::BridgeFlightOperation::timing_worker_prepare,
                 job->current->source_sequence, job->current->previous_sequence);
+            if (state->independent_pacing && job->pair &&
+                state->auto_multiplier_active.load(std::memory_order_acquire) && !job->sources.empty()) {
+                bool all_ready = true;
+                for (const auto& src : job->sources) {
+                    if (!src || !src->history ||
+                        src->history->diagnostic_completed_value() < src->capture.fence_value) {
+                        all_ready = false;
+                        break;
+                    }
+                }
+                job->auto_synth_uncontended = all_ready;
+                job->auto_synth_submitted_ns = all_ready ? xrfg::interface_clock_ns() : 0;
+            }
             const auto prepare_source = [&] {
                 return prepare_projection_frame(
                     job->snapshot, job->mappings, job->pair, job->fraction, true,
@@ -16141,7 +17336,8 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                         ? std::span<const PostAfwFrameInput>{job->post_afw_frame->inputs}
                         : std::span<const PostAfwFrameInput>{},job->extra_fraction,
                     job->synthetic_camera ? &*job->synthetic_camera : nullptr,
-                    job->extra_camera ? &*job->extra_camera : nullptr,job->third_fraction,job->third_camera?&*job->third_camera:nullptr,job->sources,false,job->aer_direct_4x);
+                    job->extra_camera ? &*job->extra_camera : nullptr,job->third_fraction,job->third_camera?&*job->third_camera:nullptr,job->sources,false,job->aer_direct_4x,
+                    state->independent_pacing ? job->effective_multiplier : 0U);
             };
             prepared = prepare_source();
             unsigned streamed_eyes{};
@@ -16205,7 +17401,9 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                     preparation_cleanup_failed = true;
                 }
             }
-            state->generation_status = prepared.kind == PreparedGenerationKind::pair
+            const bool auto_1x_ready = prepared.kind == PreparedGenerationKind::prime &&
+                job->effective_multiplier == 1U && state->auto_multiplier_active.load(std::memory_order_acquire);
+            state->generation_status = (prepared.kind == PreparedGenerationKind::pair || auto_1x_ready)
                 ? xrfg::autonomous::GenerationState::ready : prepared.kind == PreparedGenerationKind::prime
                 ? xrfg::autonomous::GenerationState::recovering : xrfg::autonomous::GenerationState::waiting;
             xrfg::bridge_flight_logger().end(prepare_token,
@@ -16268,9 +17466,33 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
             bool delayed_completion=early_delayed;
             const auto preparation_us=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now()-work_started).count());
+            std::uint64_t pure_synth_us{};
+            const bool streamed_first_published = completion && first_result == S_OK && job->first_published;
             bool success = !preparation_cleanup_failed && SUCCEEDED(first_result) &&
                 finish_worker_outputs(state, prepared, job->current->source_sequence,
-                    &delayed_completion, preparation_us, deferred_completion, discard_stale);
+                    &delayed_completion, preparation_us, deferred_completion, discard_stale,
+                    (completion && job->pair && !discard_stale) ? &pure_synth_us : nullptr,
+                    streamed_first_published);
+            if (completion && success && job->pair && !discard_stale && job->effective_multiplier >= 2U) {
+                std::uint64_t measured_us = 0;
+                bool tail_only = false;
+                if (job->auto_synth_uncontended && job->auto_synth_submitted_ns > 0) {
+                    const auto elapsed_ns = xrfg::interface_clock_ns() - job->auto_synth_submitted_ns;
+                    if (elapsed_ns > 0 && elapsed_ns < 50'000'000LL) {
+                        measured_us = static_cast<std::uint64_t>(elapsed_ns / 1000LL);
+                    }
+                } else if (pure_synth_us > 0 && pure_synth_us < 50'000ULL) {
+                    measured_us = pure_synth_us;
+                    tail_only = streamed_first_published;
+                }
+                if (measured_us > 0) {
+                    const std::uint64_t packed =
+                        (static_cast<std::uint64_t>(job->effective_multiplier & 0xFFU) << 32) |
+                        (static_cast<std::uint64_t>(tail_only ? 1ULL : 0ULL) << 40) |
+                        (measured_us & 0xFFFFFFFFULL);
+                    state->auto_last_synth_packed.store(packed, std::memory_order_relaxed);
+                }
+            }
             if(success && job->independent_synthetic_ready_ns)
                 xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
                     113507,job->current->source_sequence,xrfg::interface_clock_ns(),job->independent_synthetic_ready_ns);
@@ -16454,7 +17676,7 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
             if (!success) {
                 {std::scoped_lock lock(state->presenter_mutex);
                  if(state->presenter_stop_requested) {
-                     state->synthesis_busy=false;
+                     if(completion)state->independent_completion_busy=false;else state->synthesis_busy=false;
                      state->presenter_condition.notify_all();
                      break;
                  }}
@@ -16642,8 +17864,9 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                         const auto completion=xrfg::bridge_flight_logger().begin(
                             xrfg::BridgeFlightOperation::timing_synthesis_complete,
                             job->current->source_sequence,handle_value(resource.application_swapchain));
-                        const auto ready=wait_composition_fence(g.worker_fence.Get(),g.worker_fence_value,
-                            kFrameStartSynthesisWaitMilliseconds);
+                        bool deferred_delayed{};
+                        const auto ready=wait_recoverable_private_fence(state,g.worker_fence.Get(),
+                            g.worker_fence_value,deferred_delayed);
                         xrfg::bridge_flight_logger().end(completion,xrfg::BridgeFlightOperation::timing_synthesis_complete,
                             ready,job->current->source_sequence,handle_value(resource.application_swapchain));
                         completed=SUCCEEDED(ready)&&completed;
@@ -17515,9 +18738,14 @@ void retire_unused_composition_outputs(const std::shared_ptr<SessionState>& stat
     std::optional<ProjectionSnapshot> previous;
     { std::scoped_lock lock(state->mutex); previous=state->previous_projection; }
     if(state->nvidia_options.ofr)job->aer_previous=previous;
-    job->fraction=job->aer_direct_4x ? .25F : state->nvidia_options.ofr ? .5F : synthetic_interpolation_fraction(state,previous,job->snapshot);
-    job->extra_fraction=job->aer_direct_4x ? .50F : synthetic_interpolation_fraction(state,previous,job->snapshot,1);
-    job->third_fraction=job->aer_direct_4x ? .75F : synthetic_interpolation_fraction(state,previous,job->snapshot,2);
+    if (state->independent_pacing) observe_auto_multiplier(*state);
+    const unsigned job_multiplier = (state->independent_pacing && !state->nvidia_options.ofr)
+        ? active_frame_multiplier(*state) : native_frame_multiplier(*state);
+    job->effective_multiplier = job_multiplier;
+    const unsigned fraction_frames = job_multiplier >= 2U ? job_multiplier : 2U;
+    job->fraction=job->aer_direct_4x ? .25F : state->nvidia_options.ofr ? .5F : synthetic_interpolation_fraction(state,previous,job->snapshot,0,fraction_frames);
+    job->extra_fraction=job->aer_direct_4x ? .50F : synthetic_interpolation_fraction(state,previous,job->snapshot,1,fraction_frames);
+    job->third_fraction=job->aer_direct_4x ? .75F : synthetic_interpolation_fraction(state,previous,job->snapshot,2,fraction_frames);
     job->mappings.assign(mappings.begin(), mappings.end());
     if (previous && (state->nvidia_options.ofr || xrfg::autonomous::r19_camera_enabled.load(std::memory_order_acquire))) {
         const auto camera_scene = state->nvidia_options.ofr ? ofr_scene_projection(job->snapshot, job->mappings) : std::nullopt;
@@ -17527,7 +18755,7 @@ void retire_unused_composition_outputs(const std::shared_ptr<SessionState>& stat
     }
     job->post_afw_frame = std::move(post_afw_frame);
     job->osr_pair_phase=job->post_afw_frame && independent_osr_optical_pair(*state);
-    job->stereo_recovery=independent_stereo_recovery(*state);
+    job->stereo_recovery=independent_stereo_recovery(*state) && job_multiplier>=2U;
     job->current = std::make_shared<ThreeSlotFrame>();
     job->current->queued_at=std::chrono::steady_clock::now();
     if(state->independent_pacing) {
@@ -17566,14 +18794,14 @@ void retire_unused_composition_outputs(const std::shared_ptr<SessionState>& stat
         {std::scoped_lock lock(state->presenter_mutex);
          if(state->presenter_stop_requested)return XR_ERROR_SESSION_NOT_RUNNING;
          if(XR_FAILED(state->presenter_failure))return state->presenter_failure;
-         job->pair=metadata_pairable && state->director_anchor_sequence!=0;
-         job->triple=job->pair && (native_frame_multiplier(*state)>=3 || job->aer_direct_4x);
-         job->quad=job->pair && (native_frame_multiplier(*state)>=4 || job->aer_direct_4x);
+         job->pair=metadata_pairable && state->director_anchor_sequence!=0 && (job_multiplier>=2U || job->aer_direct_4x);
+         job->triple=job->pair && (job_multiplier>=3U || job->aer_direct_4x);
+         job->quad=job->pair && (job_multiplier>=4U || job->aer_direct_4x);
          if(claim_batch_deadlines) {
              const unsigned batch_outputs=!job->pair?1U:state->nvidia_options.ofr
                  ? (job->aer_direct_4x?4U:(job->snapshot.aer_fresh_mask==3?2U:1U)*
                      (job->aer_double && !state->independent_aer_double_unavailable?2U:1U))
-                 : native_frame_multiplier(*state);
+                 : job_multiplier;
              job->independent_first_due_ns=state->independent_batch_deadlines.claim(
                  job->independent_first_due_ns,job->independent_period_ns,batch_outputs);
          }
@@ -19303,15 +20531,34 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
             return S_OK;
         }
         const bool reserve_changed=prior.pacing_buffer!=control.desired.pacing_buffer;
+        const bool priority_changed=prior.pacing_priority!=control.desired.pacing_priority;
+        const bool auto_policy_changed=prior.auto_multiplier!=control.desired.auto_multiplier ||
+            prior.auto_allow_1x!=control.desired.auto_allow_1x ||
+            prior.auto_max_multiplier!=control.desired.auto_max_multiplier;
+        const bool dlssg_retain_changed=control.desired.frame_generation==2 &&
+            prior.auto_multiplier!=control.desired.auto_multiplier;
         prior.pacing_buffer=control.desired.pacing_buffer;
-        if(reserve_changed && prior==control.desired) {
-            // Retain compatibility with older INIs without resetting generation.
-            // Independent delivery manages its allowance automatically.
+        prior.pacing_priority=control.desired.pacing_priority;
+        if (!dlssg_retain_changed) {
+            prior.auto_multiplier=control.desired.auto_multiplier;
+            prior.auto_allow_1x=control.desired.auto_allow_1x;
+            prior.auto_max_multiplier=control.desired.auto_max_multiplier;
+        }
+        state->independent_pacing_priority.store(control.desired.pacing_priority,std::memory_order_release);
+        if((reserve_changed || priority_changed || (auto_policy_changed && !dlssg_retain_changed)) && prior==control.desired) {
+            // Apply Pacing Priority (Low Latency / Smooth CPU), legacy pacing_buffer,
+            // and same-capacity Auto multiplier policy live without draining generation.
+            state->auto_multiplier_requested=control.desired.auto_multiplier;
+            state->auto_allow_1x_requested=control.desired.auto_allow_1x;
+            state->auto_max_multiplier_requested=std::clamp(control.desired.auto_max_multiplier,2,4);
+            configure_auto_multiplier(*state);
             state->applied_generation_settings=control.desired;
             state->control_revision=control.revision;
             xrfg::embedded::applied(state->control_id,control.revision,state->menu_enabled,S_OK);
             xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::embedded_configuration,
-                98901,control.revision,control.desired.pacing_buffer,state->independent_pacing);
+                priority_changed?113513:auto_policy_changed?123101:98901,control.revision,
+                priority_changed?control.desired.pacing_priority:auto_policy_changed?(control.desired.auto_multiplier?1:0):control.desired.pacing_buffer,
+                state->application_thread_model.load(std::memory_order_acquire));
             return S_OK;
         }
         const bool pacing_changed=prior.pacing_mode!=control.desired.pacing_mode;
@@ -19361,7 +20608,7 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
         // An optical route may have promoted before RIFE was selected. Its
         // borrowed 2X owner is not a hardware restriction on ordered outputs.
         // Drain/join it before validating and bootstrapping the native worker.
-        stop_continuous_presenter(state);
+        stop_continuous_presenter(state, /*session_ending=*/false);
         state->pipelined_presenter_mode=false;
         state->pipelined_presenter_start_requested=false;
         state->presenter_start_requested=false;
@@ -19420,14 +20667,21 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
     const bool nvidia_new_route = control.desired.backend >= 2;
     const bool djules_route = control.desired.backend == 3;
     const auto generation_mode = static_cast<xrfg::D3D12FrameGenerationMode>(control.desired.frame_generation);
+    const bool fidelity_fx_backend =
+        backend == xrfg::D3D12OpticalFlowBackend::fidelity_fx;
+    const bool enhanced_nvidia_input =
+        xrfg::nvidia_enhanced_flow_input(state->independent_pacing, nvidia_new_route);
+    const auto flow_encoding = xrfg::flow_encoding_for_session(
+        fidelity_fx_backend, state->independent_pacing, nvidia_new_route);
     xrfg::D3D12NvidiaOpticalFlowOptions options{
         static_cast<xrfg::D3D12NvidiaPerformancePreset>(control.desired.preset),
         static_cast<xrfg::D3D12NvidiaInputScale>(control.desired.scale), control.desired.backward,
-        nvidia_new_route, xrfg::flow_encoding_for_route(nvidia_new_route), nvidia_new_route, control.desired.native_scale};
+        enhanced_nvidia_input, flow_encoding, enhanced_nvidia_input, control.desired.native_scale};
     options.ofr=control.desired.ofr&&control.desired.enabled;options.ofr_swap=control.desired.ofr_swap;
     options.rife_model=control.desired.rife_model;
     options.rife_resolution_percent=control.desired.rife_resolution;
     options.rife_multiplier=control.desired.rife_multiplier;
+    options.retain_native_outputs=control.desired.auto_multiplier;
     if(control.desired.enabled && !state->afw_only && options.rife_model>=0 && options.rife_multiplier>2 && !rife_multiframe_capable(*state)) {
         // A refused revision must be observable as an error, not an eternal
         // pending transaction. Preserve the already-working route/enable state.
@@ -19448,12 +20702,15 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
     const bool aer_direct_changed = state->independent_pacing &&
         ((options.ofr && control.desired.independent_aer_double) !=
          (state->nvidia_options.ofr && state->independent_aer_double_requested));
-    const bool changed = options.ofr!=state->nvidia_options.ofr || options.ofr_swap!=state->nvidia_options.ofr_swap || aer_direct_changed || options.rife_resolution_percent!=state->nvidia_options.rife_resolution_percent || options.rife_multiplier!=state->nvidia_options.rife_multiplier || options.rife_async!=state->nvidia_options.rife_async || options.rife_model!=state->nvidia_options.rife_model || options.hybrid!=state->nvidia_options.hybrid ||
+    const bool changed = options.ofr!=state->nvidia_options.ofr || options.ofr_swap!=state->nvidia_options.ofr_swap || aer_direct_changed || options.rife_resolution_percent!=state->nvidia_options.rife_resolution_percent || options.rife_multiplier!=state->nvidia_options.rife_multiplier || options.rife_async!=state->nvidia_options.rife_async || options.rife_model!=state->nvidia_options.rife_model || options.hybrid!=state->nvidia_options.hybrid || options.retain_native_outputs!=state->nvidia_options.retain_native_outputs ||
         control.desired.hybrid!=state->hybrid_requested || force_startup_rendezvous || state->control_reconfigure_required || backend != state->optical_flow_backend ||
         options.preset != state->nvidia_options.preset ||
         options.input_scale != state->nvidia_options.input_scale ||
         options.bidirectional != state->nvidia_options.bidirectional ||
         options.native_scale != state->nvidia_options.native_scale ||
+        options.input_encoding != state->nvidia_options.input_encoding ||
+        options.pose_compensated_input != state->nvidia_options.pose_compensated_input ||
+        options.grayscale_input != state->nvidia_options.grayscale_input ||
         generation_mode != state->frame_generation_mode ||
         nvidia_new_route != state->nvidia_new_route || djules_route != state->djules_route ||
         state->separate_synthesis != effective_separation || state->lower_vram != effective_reduction;
@@ -19800,6 +21057,11 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
     // Keep the selected preference for re-enable, but no director deadlines,
     // held phase or sole-director framework policy may remain effective OFF.
     state->menu_enabled = SUCCEEDED(result) && control.desired.enabled;
+    state->independent_pacing_priority.store(control.desired.pacing_priority, std::memory_order_release);
+    state->auto_multiplier_requested = control.desired.auto_multiplier;
+    state->auto_allow_1x_requested = control.desired.auto_allow_1x;
+    state->auto_max_multiplier_requested = std::clamp(control.desired.auto_max_multiplier, 2, 4);
+    configure_auto_multiplier(*state);
     if(state->private_runtime) {
         state->private_runtime->set_ready_clock(state->menu_enabled && ordered_multiframe(*state));
         state->private_runtime->set_rife_handoff(xrfg::rife_native_handoff_required(
@@ -20320,7 +21582,7 @@ void update_aer_input(SessionState& state,const XrFrameEndInfo* info,
         state.aer_input_warning=false;
         return;
     }
-    const bool known=state.uevr_afr && uevr_reports_aer();
+    const bool known=(state.uevr_afr && uevr_reports_aer()) || (state.ref_afr && ref_reports_aer());
     struct RenderIdentity { std::uint32_t producer{}; std::uint64_t stream{}, id{}; };
     std::array<xrfg::ofr::Source,2> releases{};
     std::array<RenderIdentity,2> renders{};
@@ -20455,6 +21717,11 @@ XrResult layer_end_frame_impl(
             budget.fallback=state->luke_aux_budget_inline.load();
             const auto pacing=state->independent_pacing && state->private_runtime
                 ? state->private_runtime->independent_load() : xrfg::PrivateOpenXrRuntime::IndependentLoad{};
+            const auto eye_extent=xrfg::submitted_eye_extent(frame);
+            if (eye_extent.width && eye_extent.height) {
+                state->submitted_eye_width.store(eye_extent.width,std::memory_order_relaxed);
+                state->submitted_eye_height.store(eye_extent.height,std::memory_order_relaxed);
+            }
             xrfg::autonomous::publish_runtime_status(state->native_dlss_generated_frames,
             state->generation_status.load(std::memory_order_relaxed),
             state->generation_initialization_result.load(std::memory_order_relaxed),
@@ -20463,7 +21730,7 @@ XrResult layer_end_frame_impl(
             state->independent_pacing?xrfg::autonomous::kIndependentPacingMode:state->private_runtime?(state->private_runtime->director_enabled()?(single_director_pacing(*state)?1:2):0):0,state->dispatch->steamvr_runtime,state->afw_only,
         state->private_runtime && state->luke_afw_enabled && state->luke_shared_swapchains,
         false, // no title forces the INI-only sharing policy
-        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,xrfg::benchmark_eye_long_side(frame),session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),state->rife_ready_after_ms.load(),state->guided_generation_ms.load(),pacing.expired,pacing.reserve,native_frame_multiplier(*state),state->aer_input_warning.load(),state->uevr_blocker_mask.load(std::memory_order_acquire)); }
+        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,xrfg::benchmark_eye_long_side(frame),session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),state->rife_ready_after_ms.load(),state->guided_generation_ms.load(),pacing.expired,pacing.reserve,published_frame_multiplier(*state),state->aer_input_warning.load(),state->uevr_blocker_mask.load(std::memory_order_acquire),state->application_thread_model.load(std::memory_order_acquire),state->auto_multiplier_active.load(std::memory_order_acquire),state->submitted_eye_width.load(std::memory_order_relaxed),state->submitted_eye_height.load(std::memory_order_relaxed)); }
     } runtime_report_scope{state,end_info};
     configure_session_guide_capture(*state);
     const std::uint32_t diagnostic_capture_frame =
@@ -20485,6 +21752,48 @@ XrResult layer_end_frame_impl(
         state->luke_frame_motion_vectors.reset();
     }
 
+    // Smooth CPU pacing (multi-threaded games only): runs on the render thread
+    // AFTER frame_call_lock unlocks and AFTER the frame is handed to synthesis,
+    // so MainThread is completely unblocked in xrWaitFrame.
+    struct SmoothCpuPacingScope {
+        const std::shared_ptr<SessionState>& state;
+        bool armed{};
+        bool skip_transition_frame{};
+        std::int64_t physical{};
+        unsigned divisor{1};
+        bool menu_enabled{}, ofr_enabled{}, paired{}, stereo{};
+        void arm(const SessionState& s) noexcept {
+            if (skip_transition_frame || !independent_smooth_cpu_active(s)) return;
+            const auto load_period = s.private_runtime ? s.private_runtime->independent_load().period : 0;
+            const auto raw_period = load_period >= 2'000'000 && load_period <= 50'000'000
+                ? load_period : s.history_capture_wait_period.load(std::memory_order_relaxed);
+            physical = std::clamp<std::int64_t>(raw_period > 0 ? raw_period : 11'111'111, 2'000'000, 50'000'000);
+            const bool aer_double = s.nvidia_options.ofr &&
+                xrfg::embedded::snapshot().desired.independent_aer_double &&
+                !s.independent_aer_double_unavailable;
+            divisor = !s.menu_enabled ? 1U : s.nvidia_options.ofr
+                ? (s.ofr_delivery.load() == 2 ? 2U : 1U) * (aer_double ? 2U : 1U)
+                : active_frame_multiplier(s);
+            menu_enabled = s.menu_enabled;
+            ofr_enabled = s.nvidia_options.ofr;
+            paired = independent_osr_optical_pair(s);
+            stereo = independent_stereo_recovery(s);
+            armed = true;
+        }
+        ~SmoothCpuPacingScope() {
+            if (!armed) return;
+            std::unique_lock smooth_lock(state->smooth_cpu_pace_mutex);
+            std::int64_t target{};
+            {
+                const auto now = xrfg::interface_clock_ns();
+                std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+                target = state->independent_source_clock.claim(now, physical, divisor);
+            }
+            pace_independent_source_appointment(*state, nullptr, target, physical, divisor,
+                menu_enabled, ofr_enabled, paired, stereo, true);
+        }
+    } smooth_cpu_pacing{state};
+
     // The inline second cycle releases this lock before the next app wait.
     std::unique_lock frame_call_lock(state->frame_call_mutex);
     if(const auto now=GetTickCount64();now>=state->next_snapshot_retirement_ms) {
@@ -20501,6 +21810,7 @@ XrResult layer_end_frame_impl(
     mark_application_release(state.get());
     { std::scoped_lock lock(state->binding_join_mutex);
       state->app_end_frame_release_value = state->app_release_counter; }
+    observe_projection_depth_bindings(*state, end_info);
     PrivateDepthStrip private_depth_storage;
     end_info = strip_private_depth(*state, end_info, private_depth_storage);
     if (state->steamvr_delivery && end_info && end_info->layerCount &&
@@ -20592,7 +21902,13 @@ XrResult layer_end_frame_impl(
             xrfg::BridgeFlightOperation::luke_frame_contract,
             S_OK, 126,
             startup_request->stream, startup_request->epoch);
+    const int prior_pacing_priority = state->independent_pacing_priority.load(std::memory_order_acquire);
     const HRESULT control_result = apply_embedded_control(state, startup_request.has_value(), end_info);
+    // When switching Low Latency -> Smooth CPU live, MainThread's xrWaitFrame
+    // may already have claimed/be waiting on this frame's source appointment.
+    // Let RenderThread take over on the next frame to avoid double-claiming.
+    if (prior_pacing_priority == 0 && state->independent_pacing_priority.load(std::memory_order_acquire) == 1)
+        smooth_cpu_pacing.skip_transition_frame = true;
     if(state->nvidia_options.ofr)interface_stamp.aer_evidence=std::atomic_load(&xrfg::embedded::ofr_evidence);
     if(state->private_runtime && requested_ordered_multiframe(desired_control.desired) &&
         pipelined_presenter_mode && !state->pipelined_presenter_mode) {
@@ -20778,7 +22094,7 @@ XrResult layer_end_frame_impl(
         if (XR_SUCCEEDED(result) && end_info)
             consume_application_frame(state, end_info->displayTime,
                 consume_in_submission_order, match_latest_by_submission);
-        stop_continuous_presenter(state);
+        stop_continuous_presenter(state, /*session_ending=*/false);
         clear_generation_continuity(state);
         return result;
     }
@@ -20857,8 +22173,9 @@ XrResult layer_end_frame_impl(
                 blackbar_inline_submission(*state,end_info,physical_slot);
             // OSR fills the other eye of a source frame. Its delivery is the
             // reference for this cycle, including the first-eye inserted End.
-            if (state->uevr_afr && state->fps_overlay)
-                state->fps_overlay->set_afw_active(uevr_afr_osr_overlay_active(*state));
+            if ((state->uevr_afr || state->ref_afr) && state->fps_overlay)
+                state->fps_overlay->set_afw_active(
+                    uevr_afr_osr_overlay_active(*state) || ref_afr_osr_overlay_active(*state));
             const XrResult end_result = use_continuous_presenter
                 ? submit_borrowed_to_presenter()
                 : with_runtime_entry(state, [&] {
@@ -20898,7 +22215,7 @@ XrResult layer_end_frame_impl(
                 if (ordinary_djules_route(*state) && state->vdxr_legacy)
                     xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
                         603,static_cast<std::uint64_t>(reason),state->presenter_restore_after_bypass?1:0,state->split_frame_loop?1:0);
-                stop_continuous_presenter(state);
+                stop_continuous_presenter(state, /*session_ending=*/false);
                 state->pipelined_presenter_start_requested = false;
                 state->presenter_start_requested = false;
                 if (pipelined_presenter_mode && !presenter_forbidden(*state)) {
@@ -21009,9 +22326,15 @@ XrResult layer_end_frame_impl(
             }
         }
     }
+    if (!state->luke_afw_enabled) {
+        push_foveated_projection_subimages(end_info);
+    }
     if (manually_disarmed || state->generation_budget_exhausted.load(std::memory_order_acquire) ||
         ((generation_cooling_down || !state->menu_enabled) &&
           !afw_selected)) {
+        if (!state->luke_afw_enabled && xrfg::foveated::is_enabled()) {
+            note_projection_eyes_direct(end_info);
+        }
         return bypass_generation(manually_disarmed
                 ? GenerationPrepareReason::manual_disarmed
                 : structural_quarantine_active
@@ -21623,7 +22946,7 @@ XrResult layer_end_frame_impl(
             remember_projection_stream(*state,current_snapshot,source_sequence);
             state->generation_failure_streak = 0;
         }
-        if(XR_SUCCEEDED(handoff)) { frame_call_lock.unlock(); delay_djules_application_release(state); }
+        if(XR_SUCCEEDED(handoff)) { smooth_cpu_pacing.arm(*state); frame_call_lock.unlock(); delay_djules_application_release(state); }
         return handoff;
     }
     if (use_continuous_presenter && !state->luke_afw_enabled) {
@@ -21678,7 +23001,8 @@ XrResult layer_end_frame_impl(
         ? xrfg::autonomous::GenerationState::ready : prepared.kind == PreparedGenerationKind::prime
         ? xrfg::autonomous::GenerationState::recovering : xrfg::autonomous::GenerationState::waiting;
     if (state->fps_overlay) {
-        state->fps_overlay->set_afw_active(uevr_afr_osr_overlay_active(*state) ||
+        state->fps_overlay->set_afw_active(
+            uevr_afr_osr_overlay_active(*state) || ref_afr_osr_overlay_active(*state) ||
             (afw_selected && prepared.kind != PreparedGenerationKind::none));
     }
 
@@ -22185,7 +23509,7 @@ XrResult layer_end_frame_impl(
                 xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
                     604,static_cast<std::uint64_t>(prepare_reason),0,state->split_frame_loop?1:0);
             state->presenter_restore_after_bypass=false;
-            stop_continuous_presenter(state);
+            stop_continuous_presenter(state, /*session_ending=*/false);
             std::scoped_lock lock(state->mutex);
             state->steamvr_throttled_wait_streak = 0;
             state->unpaced_wait_streak = 0;
@@ -22268,6 +23592,7 @@ XrResult layer_end_frame_impl(
             // S/B are queued now. Allow the application to render ahead;
             // admission at its next EndFrame prevents output reuse/backlog.
             if (presenter_content_lock.owns_lock()) presenter_content_lock.unlock();
+            if (XR_SUCCEEDED(result)) smooth_cpu_pacing.arm(*state);
             frame_call_lock.unlock();
             return !state->independent_pacing && single_director_pacing(*state) ? wait_for_presenter_idle(state) : result;
         }
@@ -22287,6 +23612,7 @@ XrResult layer_end_frame_impl(
         //
         // The frame lock goes first: an application whose wait runs on another
         // thread must not be shut out of xrWaitFrame while this waits.
+        if (XR_SUCCEEDED(result)) smooth_cpu_pacing.arm(*state);
         frame_call_lock.unlock();
         if(state->independent_pacing)return result;
         if (single_director_pacing(*state)) {
@@ -22477,6 +23803,7 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_end_session(XrSession session) {
 }
 
 #include "uevr_afr_osr.inc"
+#include "reframework_afr_osr.inc"
 
 XRAPI_ATTR XrResult XRAPI_CALL layer_wait_frame(
     XrSession session,
@@ -22490,8 +23817,10 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_wait_frame(
     const XrResult result = guard_c_api_boundary([&] {
         const XrResult waited = layer_wait_frame_impl(session, wait_info, frame_state, &interface_call);
         if (XR_SUCCEEDED(waited))
-            if (const auto state = find_session(session); state && state->uevr_afr)
-                uevr_afr_observe_wait(*state, frame_state);
+            if (const auto state = find_session(session)) {
+                if (state->uevr_afr) uevr_afr_observe_wait(*state, frame_state);
+                else if (state->ref_afr) ref_afr_observe_wait(*state, frame_state);
+            }
         return waited;
     });
     xrfg::bridge_flight_logger().end(
@@ -22696,12 +24025,15 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_release_swapchain_image(
         xrfg::BridgeFlightOperation::application_swapchain_release,
         handle_value(swapchain));
     const XrResult result = guard_c_api_boundary([&] {
-        // UEVR Alternating/AFR: OSR around the release of an eye image.
+        // UEVR / REFramework Alternating/AFR: OSR around the release of an eye image.
         const auto chain = find_swapchain(swapchain);
         const bool uevr = chain && chain->session && chain->session->uevr_afr;
+        const bool reframework = !uevr && chain && chain->session && chain->session->ref_afr;
         if (uevr) uevr_afr_before_release(chain);
+        else if (reframework) ref_afr_before_release(chain);
         const XrResult released = layer_release_swapchain_image_impl(swapchain, release_info, &interface_call);
         if (uevr) uevr_afr_after_release(chain, released);
+        else if (reframework) ref_afr_after_release(chain, released);
         return released;
     });
     xrfg::bridge_flight_logger().end(
@@ -22727,8 +24059,13 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_end_frame(
         // this one carries the display time of the frame begun for it.
         UevrEndFrameRewrite rewritten;
         const XrFrameEndInfo* info = end_info;
-        if (const auto state = find_session(session); state && state->uevr_afr)
-            if (uevr_afr_observe_end_frame(*state, end_info, rewritten)) info = &rewritten.info;
+        if (const auto state = find_session(session)) {
+            if (state->uevr_afr) {
+                if (uevr_afr_observe_end_frame(*state, end_info, rewritten)) info = &rewritten.info;
+            } else if (state->ref_afr) {
+                if (ref_afr_observe_end_frame(*state, end_info, rewritten)) info = &rewritten.info;
+            }
+        }
         return layer_end_frame_impl(session, info, &interface_call, rewritten.discard);
     });
     xrfg::bridge_flight_logger().end(

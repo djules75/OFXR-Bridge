@@ -285,8 +285,7 @@ bool interleaved_frames(const DlssMotionVectorFrame& current,
 std::uint32_t invalid_bits(const DlssMotionVectorPublication& publication) noexcept {
     const auto& vulkan_output = publication.vulkan_output_extent;
     const bool native_marker = vulkan_output && vulkan_output->width && vulkan_output->height &&
-        publication.protect_snapshot_lifetime && !publication.snapshot_output &&
-        !publication.direct_output_receipt;
+        !publication.snapshot_output && !publication.direct_output_receipt;
     if (publication.stream == 0 || (!publication.output && !native_marker) ||
         publication.motion_vectors == nullptr ||
         publication.producer_queue == nullptr ||
@@ -422,6 +421,20 @@ HRESULT snapshot_resource(
     }
 
     D3D12_RESOURCE_DESC description = source->GetDesc();
+    const bool copy_mip0_only =
+        description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        description.DepthOrArraySize == 1 &&
+        description.SampleDesc.Count == 1 &&
+        description.MipLevels > 1 &&
+        !(description.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    if (copy_mip0_only) {
+        description.MipLevels = 1;
+    }
+    // Snapshots are read-only copies (SRV / copy source); never allocate
+    // unnecessary RT/UAV metadata or compression tables, while preserving
+    // ALLOW_DEPTH_STENCIL required by D3D12 for depth-stencil formats.
+    description.Flags &= ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     // The observed NGX SR/RR MotionVectors input has the documented float-XY
     // contract. Dead Space allocates that field as RG16_TYPELESS. Preserve its
     // bits in the existing owned copy using the compatible RG16_FLOAT format;
@@ -451,12 +464,13 @@ HRESULT snapshot_resource(
         for (std::size_t index = 0; index < capacity; ++index) {
             auto& slot = snapshots[index];
             if (!reusable(slot)) continue;
-            if (index >= 4 && slot.last_adaptive_publication &&
+            const bool is_compatible = compatible(slot);
+            if ((index >= 4 || !is_compatible) && slot.resource && slot.last_adaptive_publication &&
                 adaptive_publication - slot.last_adaptive_publication >= kGuideOverflowIdlePublications) {
                 slot = {};
                 continue;
             }
-            if (selected == capacity && compatible(slot)) selected = index;
+            if (selected == capacity && is_compatible) selected = index;
         }
     }
     if (selected == capacity && adaptive_history) {
@@ -534,7 +548,19 @@ HRESULT snapshot_resource(
     if (before_count != 0) {
         producer_command_list->ResourceBarrier(before_count, before.data());
     }
-    producer_command_list->CopyResource(slot.resource.Get(), source);
+    if (copy_mip0_only) {
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.pResource = slot.resource.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION src{};
+        src.pResource = source;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.SubresourceIndex = 0;
+        producer_command_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    } else {
+        producer_command_list->CopyResource(slot.resource.Get(), source);
+    }
 
     std::array<D3D12_RESOURCE_BARRIER, 2> after{};
     UINT after_count = 0;
@@ -748,7 +774,7 @@ std::shared_ptr<const DlssMotionVectorFrame> publish_dlss_motion_vectors(
         std::shared_ptr<DlssSnapshotRetention> motion_retention, depth_retention;
         const bool retain_snapshots=publication.protect_snapshot_lifetime || publication.direct_output_receipt;
         const std::size_t retained_capacity=publication.direct_output_receipt ? 6 : kSnapshotSlotCount;
-        const auto adaptive_publication = publication.raw_motion_variable_interval ? state.next_publication : 0;
+        const auto adaptive_publication = retain_snapshots ? state.next_publication : 0;
         auto* adaptive_history = adaptive_publication && publication.protect_snapshot_lifetime ? &stream : nullptr;
         const auto snapshot_motion=[&] { return snapshot_resource(stream.snapshots, stream.next_snapshot,
                 publication.motion_vectors, publication.resource_state,
@@ -1648,7 +1674,8 @@ std::array<std::shared_ptr<const DlssMotionVectorSet>, kDlssMotionVectorEyeCount
 resolve_view_placed_dlss_guides(
     ID3D12CommandQueue* consumer_queue,
     const std::array<DlssEyeView, kDlssMotionVectorEyeCount>& eyes,
-    const std::array<std::uint64_t, kDlssMotionVectorEyeCount>& released_at) noexcept {
+    const std::array<std::uint64_t, kDlssMotionVectorEyeCount>& released_at,
+    bool allow_inset_only) noexcept {
     std::array<std::shared_ptr<const DlssMotionVectorSet>, kDlssMotionVectorEyeCount> none{};
     try {
         if (!g_tracking_enabled.load(std::memory_order_acquire) || consumer_queue == nullptr) {
@@ -1750,9 +1777,199 @@ resolve_view_placed_dlss_guides(
         if (!by_release) {
             search([](std::size_t, std::size_t) { return true; });
         }
+        const auto project_rect = [](const DlssViewGeometry& g, const DlssEyeView& view,
+                                     std::array<float, 4>& out) noexcept -> bool {
+            const double eye_width = static_cast<double>(view.tan_right) - view.tan_left;
+            const double eye_height = static_cast<double>(view.tan_up) - view.tan_down;
+            if (!g.known || view.x < 0 || view.y < 0 || view.width == 0 || view.height == 0 ||
+                !(eye_width > 0.0) || !(eye_height > 0.0)) return false;
+            const double left = view.x + (g.tan_left - view.tan_left) / eye_width * view.width;
+            const double right = view.x + (g.tan_right - view.tan_left) / eye_width * view.width;
+            const double top = view.y + (view.tan_up - g.tan_up) / eye_height * view.height;
+            const double bottom = view.y + (view.tan_up - g.tan_down) / eye_height * view.height;
+            const double w = right - left, h = bottom - top;
+            if (!std::isfinite(left) || !std::isfinite(top) || !std::isfinite(w) || !std::isfinite(h) ||
+                !(w >= 8.0) || !(h >= 8.0)) return false;
+            out = {static_cast<float>(left), static_cast<float>(top),
+                   static_cast<float>(w), static_cast<float>(h)};
+            return true;
+        };
         if (best >= kNoFit) {
-            state.statistics.status = DlssMotionVectorStatus::output_not_direct;
-            return none;
+            if (!allow_inset_only || candidates.size() < 2) {
+                state.statistics.status = DlssMotionVectorStatus::output_not_direct;
+                return none;
+            }
+            // Fovea-only fallback for Hybrid (e.g. Quad-View DFR where DLSS runs
+            // only on the fovea pass, with no peripheral DLSS stream). Match two
+            // distinct inset streams strictly inside each eye's view, with valid
+            // previous frames for gaze-shift motion compensation.
+            struct InsetChoice {
+                bool valid{};
+                std::shared_ptr<const DlssMotionVectorFrame> cur, prv;
+                std::array<float, 4> cur_rect{}, prv_rect{};
+                double score{};
+            };
+            std::vector<std::array<InsetChoice, kDlssMotionVectorEyeCount>> inset_fit(candidates.size());
+            for (std::size_t idx = 0; idx < candidates.size(); ++idx) {
+                const Candidate& cand = candidates[idx];
+                for (std::uint32_t eye = 0; eye < kDlssMotionVectorEyeCount; ++eye) {
+                    std::shared_ptr<const DlssMotionVectorFrame> cur = cand.frame;
+                    std::shared_ptr<const DlssMotionVectorFrame> prv = cand.previous;
+                    if (released_at[eye] != 0 && cur->publication > released_at[eye]) {
+                        cur = cand.previous && cand.previous->epoch == cand.frame->epoch &&
+                                cand.previous->publication <= released_at[eye]
+                            ? cand.previous : nullptr;
+                        prv = cand.older;
+                    }
+                    if (!cur || !prv || cur->reset || !cur->motion_vectors ||
+                        cur->motion_width == 0 || cur->motion_height == 0 ||
+                        prv->epoch != cur->epoch ||
+                        (prv->serial != cur->previous_serial && prv->serial + 1 != cur->serial)) continue;
+                    const DlssViewGeometry g_cur = dlss_view_geometry(*cur);
+                    const DlssViewGeometry g_prv = dlss_view_geometry(*prv);
+                    std::array<float, 4> cur_rect{}, prv_rect{};
+                    if (!project_rect(g_cur, eyes[eye], cur_rect) ||
+                        !project_rect(g_prv, eyes[eye], prv_rect)) continue;
+                    if (cur_rect[2] >= static_cast<float>(eyes[eye].width) * 0.95F ||
+                        cur_rect[3] >= static_cast<float>(eyes[eye].height) * 0.95F) continue;
+                    const float cx = cur_rect[0] + 0.5F * cur_rect[2];
+                    const float cy = cur_rect[1] + 0.5F * cur_rect[3];
+                    if (cx < static_cast<float>(eyes[eye].x) ||
+                        cx > static_cast<float>(eyes[eye].x) + static_cast<float>(eyes[eye].width) ||
+                        cy < static_cast<float>(eyes[eye].y) ||
+                        cy > static_cast<float>(eyes[eye].y) + static_cast<float>(eyes[eye].height)) continue;
+                    // Reject severely clipped projections (>25% outside the eye image).
+                    const float ix0 = std::max(cur_rect[0], static_cast<float>(eyes[eye].x));
+                    const float iy0 = std::max(cur_rect[1], static_cast<float>(eyes[eye].y));
+                    const float ix1 = std::min(cur_rect[0] + cur_rect[2],
+                        static_cast<float>(eyes[eye].x) + static_cast<float>(eyes[eye].width));
+                    const float iy1 = std::min(cur_rect[1] + cur_rect[3],
+                        static_cast<float>(eyes[eye].y) + static_cast<float>(eyes[eye].height));
+                    if (ix1 <= ix0 || iy1 <= iy0 ||
+                        (ix1 - ix0) * (iy1 - iy0) < 0.75F * cur_rect[2] * cur_rect[3]) continue;
+                    const double dens_x = static_cast<double>(cur->motion_width) / cur_rect[2];
+                    const double dens_y = static_cast<double>(cur->motion_height) / cur_rect[3];
+                    inset_fit[idx][eye] = {true, std::move(cur), std::move(prv),
+                        cur_rect, prv_rect, dens_x * dens_y};
+                }
+            }
+            std::size_t inset_left = candidates.size(), inset_right = candidates.size();
+            const auto search_inset = [&](auto&& allowed) {
+                inset_left = candidates.size();
+                inset_right = candidates.size();
+                double best_score = -1.0;
+                std::uint64_t best_recency = 0;
+                for (std::size_t left = 0; left < candidates.size(); ++left) {
+                    if (!inset_fit[left][0].valid) continue;
+                    for (std::size_t right = 0; right < candidates.size(); ++right) {
+                        if (left == right || !inset_fit[right][1].valid || !allowed(left, right)) continue;
+                        const double score = inset_fit[left][0].score + inset_fit[right][1].score;
+                        const std::uint64_t recency =
+                            inset_fit[left][0].cur->publication + inset_fit[right][1].cur->publication;
+                        if (inset_left == candidates.size() || score > best_score * 1.01 ||
+                            (std::fabs(score - best_score) <= best_score * 0.01 && recency > best_recency)) {
+                            best_score = score;
+                            best_recency = recency;
+                            inset_left = left;
+                            inset_right = right;
+                        }
+                    }
+                }
+                return inset_left < candidates.size() && inset_right < candidates.size();
+            };
+            bool inset_by_release = false;
+            if (first_eye < kDlssMotionVectorEyeCount) {
+                inset_by_release = search_inset([&](std::size_t left, std::size_t right) {
+                    return group[left] == 0 && group[right] == 1;
+                });
+            }
+            if (!inset_by_release && !search_inset([](std::size_t, std::size_t) { return true; })) {
+                state.statistics.status = DlssMotionVectorStatus::output_not_direct;
+                return none;
+            }
+            if (!inset_by_release && inset_fit[inset_right][0].valid && inset_fit[inset_left][1].valid) {
+                const auto& a = cameras[inset_left];
+                const auto& b = cameras[inset_right];
+                const std::array<float, 3> right{
+                    a.right[0] + b.right[0], a.right[1] + b.right[1], a.right[2] + b.right[2]};
+                const double side_a = camera_side(a, right), side_b = camera_side(b, right);
+                if (std::fabs(side_a - side_b) > 1e-6) {
+                    if (side_a > side_b) std::swap(inset_left, inset_right);
+                } else {
+                    const auto order = first_guide_is_left(
+                        *inset_fit[inset_left][0].cur, *inset_fit[inset_right][1].cur);
+                    if (!order) {
+                        ++state.statistics.resolve_stale_pairs;
+                        state.statistics.status = DlssMotionVectorStatus::temporal_mismatch;
+                        return none;
+                    }
+                    if (!*order) std::swap(inset_left, inset_right);
+                }
+            }
+            std::array<std::shared_ptr<const DlssMotionVectorSet>, kDlssMotionVectorEyeCount> result{};
+            const std::array<std::size_t, kDlssMotionVectorEyeCount> chosen_insets{inset_left, inset_right};
+            for (std::uint32_t eye = 0; eye < kDlssMotionVectorEyeCount; ++eye) {
+                const auto& choice = inset_fit[chosen_insets[eye]][eye];
+                const auto& cur = choice.cur;
+                if (!same_identity(cur->producer_queue.Get(), consumer_queue) &&
+                    !(cur->producer_fence && cur->producer_fence_value != 0 &&
+                      same_device(cur->producer_fence.Get(), consumer_queue) &&
+                      SUCCEEDED(consumer_queue->Wait(cur->producer_fence.Get(),
+                          cur->producer_fence_value)))) {
+                    ++state.statistics.resolve_queue_mismatches;
+                    state.statistics.status = DlssMotionVectorStatus::queue_mismatch; log_queue_mismatch(1);
+                    return none;
+                }
+                auto placed = std::make_shared<DlssMotionVectorFrame>(*cur);
+                placed->output_x = static_cast<std::uint32_t>(eyes[eye].x);
+                placed->output_y = static_cast<std::uint32_t>(eyes[eye].y);
+                placed->output_width = eyes[eye].width;
+                placed->output_height = eyes[eye].height;
+                placed->placed = true;
+                placed->placed_motion_rect = {
+                    static_cast<float>(cur->motion_x), static_cast<float>(cur->motion_y),
+                    static_cast<float>(cur->motion_width), static_cast<float>(cur->motion_height)};
+                auto inset_copy = std::make_shared<DlssMotionVectorFrame>(*cur);
+                inset_copy->foveated_inset.reset();
+                placed->foveated_inset = std::move(inset_copy);
+                placed->foveated_inset_output_rect = choice.cur_rect;
+                placed->foveated_inset_previous_origin = {choice.prv_rect[0], choice.prv_rect[1]};
+                placed->foveated_inset_previous_extent = {choice.prv_rect[2], choice.prv_rect[3]};
+                placed->foveated_inset_only = true;
+                auto set = std::make_shared<DlssMotionVectorSet>();
+                set->eye_count = 1;
+                set->eyes[0] = std::move(placed);
+                result[eye] = std::move(set);
+            }
+            state.statistics.matched += kDlssMotionVectorEyeCount;
+            // 872 with bit 2 (4) set: fovea-only inset streams attached without periphery.
+            {
+                static std::uint64_t last_inset_only_key = ~0ULL;
+                const std::uint64_t inset_key = 4ULL | 1ULL | 2ULL |
+                    ((result[0]->eyes[0]->stream & 0xFFFFFFULL) << 8U) |
+                    ((result[1]->eyes[0]->stream & 0xFFFFFFULL) << 32U);
+                if (inset_key != last_inset_only_key) {
+                    bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 872,
+                        inset_key,
+                        static_cast<std::uint64_t>(std::lround(result[0]->eyes[0]->foveated_inset_output_rect[2])),
+                        static_cast<std::uint64_t>(std::lround(result[0]->eyes[0]->foveated_inset_output_rect[3])));
+                    last_inset_only_key = inset_key;
+                }
+            }
+            {
+                static std::uint64_t joins = 0;
+                static std::uint64_t last_key = ~0ULL;
+                const std::uint64_t key = (inset_by_release ? 1ULL : 2ULL) | 4ULL |
+                    ((result[0]->eyes[0]->stream & 0xFFFFFFULL) << 8U) |
+                    ((result[1]->eyes[0]->stream & 0xFFFFFFULL) << 32U);
+                const std::uint64_t join = joins++;
+                if (join < 16 || join % 512 == 0 || key != last_key) {
+                    bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 870,
+                        key, first_eye, candidates.size());
+                }
+                last_key = key;
+            }
+            return result;
         }
         // Two cameras that fit both eyes alike (a symmetric field): the
         // camera further left is the left eye, where the releases said nothing.
@@ -1807,23 +2024,6 @@ resolve_view_placed_dlss_guides(
         // 2024 eye-tracked Quad Views) when a narrower stream sits inside the
         // eye's view with strictly finer motion-vector density and a valid
         // previous frame for gaze-shift compensation.
-        const auto project_rect = [](const DlssViewGeometry& g, const DlssEyeView& view,
-                                     std::array<float, 4>& out) noexcept -> bool {
-            const double eye_width = static_cast<double>(view.tan_right) - view.tan_left;
-            const double eye_height = static_cast<double>(view.tan_up) - view.tan_down;
-            if (!g.known || view.x < 0 || view.y < 0 || view.width == 0 || view.height == 0 ||
-                !(eye_width > 0.0) || !(eye_height > 0.0)) return false;
-            const double left = view.x + (g.tan_left - view.tan_left) / eye_width * view.width;
-            const double right = view.x + (g.tan_right - view.tan_left) / eye_width * view.width;
-            const double top = view.y + (view.tan_up - g.tan_up) / eye_height * view.height;
-            const double bottom = view.y + (view.tan_up - g.tan_down) / eye_height * view.height;
-            const double w = right - left, h = bottom - top;
-            if (!std::isfinite(left) || !std::isfinite(top) || !std::isfinite(w) || !std::isfinite(h) ||
-                !(w >= 8.0) || !(h >= 8.0)) return false;
-            out = {static_cast<float>(left), static_cast<float>(top),
-                   static_cast<float>(w), static_cast<float>(h)};
-            return true;
-        };
         const auto pos_dist2 = [](const std::array<float, 3>& a, const std::array<float, 3>& b) noexcept {
             const double dx = static_cast<double>(a[0]) - b[0];
             const double dy = static_cast<double>(a[1]) - b[1];
@@ -2364,14 +2564,28 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
         // it as discontinuous (record 1, detail 5) for good.
         bool packed_stereo = false;
         bool aligned_packed_stereo = false;
+        bool foveated_packed_stereo = false;
+        bool foveated_single_eye = false;
+        std::uint32_t foveated_render_eye_width = 0;
+        std::uint32_t foveated_render_eye_height = 0;
         if (eye_count == 1) {
             const auto newest_publication = state.next_publication - 1;
             std::vector<Candidate> horizontal_eye_candidates;
             std::vector<Candidate> aligned_eye_candidates;
+            std::vector<Candidate> foveated_eye_candidates;
+            std::vector<Candidate> foveated_single_eye_candidates;
+            bool has_exact_eye_candidate = false;
             horizontal_eye_candidates.reserve(candidates.size());
+            const std::uint64_t half_width = description.Width / 2U;
             for (const auto& candidate : candidates) {
-                if (newest_publication - candidate.frame->publication <=
-                        kMaximumViewPublicationGap &&
+                const bool recent = newest_publication - candidate.frame->publication <=
+                    kMaximumViewPublicationGap;
+                if (recent && candidate.frame->output_x == 0 && candidate.frame->output_y == 0 &&
+                    candidate.frame->output_width == description.Width &&
+                    candidate.frame->output_height == description.Height) {
+                    has_exact_eye_candidate = true;
+                }
+                if (recent &&
                     candidate.frame->output_width != 0 &&
                     candidate.frame->output_height != 0 &&
                     description.Width ==
@@ -2379,22 +2593,109 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
                             candidate.frame->output_width) * 2U &&
                     description.Height == candidate.frame->output_height) {
                     horizontal_eye_candidates.push_back(candidate);
-                } else if (description.Width % 2U == 0 &&
-                    newest_publication - candidate.frame->publication <= kMaximumViewPublicationGap &&
+                } else if (recent &&
                     candidate.frame->output_x == 0 && candidate.frame->output_y == 0 &&
                     candidate.frame->motion_width && candidate.frame->motion_height) {
                     // UE's eye viewport can be two pixels narrower than its
                     // DLSS output (DI2: 3798 vs 3800). Accept only a round-up
                     // to four, with two unambiguous recent mono streams.
                     // Larger/different-sized outputs are not this layout.
-                    const auto rounds_to_four = [](std::uint64_t eye, std::uint64_t output) {
-                        return eye != 0 && output == ((eye + 3U) & ~std::uint64_t{3});
+                    const auto rounds_to_four = [](std::uint64_t eye_dim, std::uint64_t out_dim) {
+                        return eye_dim != 0 && out_dim == ((eye_dim + 3U) & ~std::uint64_t{3});
                     };
-                    if (rounds_to_four(description.Width / 2U, candidate.frame->output_width) &&
-                        rounds_to_four(description.Height, candidate.frame->output_height))
+                    if (description.Width % 2U == 0 &&
+                        rounds_to_four(half_width, candidate.frame->output_width) &&
+                        rounds_to_four(description.Height, candidate.frame->output_height)) {
                         aligned_eye_candidates.push_back(candidate);
+                    } else if (candidate.frame->motion_vectors) {
+                        const auto motion_desc = candidate.frame->motion_vectors->GetDesc();
+                        if (description.Width % 2U == 0 &&
+                            candidate.frame->output_width >= half_width / 4U &&
+                            candidate.frame->output_width <= half_width &&
+                            candidate.frame->output_height >= description.Height / 4U &&
+                            candidate.frame->output_height <= description.Height &&
+                            (candidate.frame->output_width < half_width ||
+                             candidate.frame->output_height < description.Height) &&
+                            motion_desc.Width == description.Width &&
+                            motion_desc.Height == description.Height) {
+                            foveated_eye_candidates.push_back(candidate);
+                        } else if ((eye == 0 || eye == 1) &&
+                            candidate.frame->output_width >= description.Width / 4U &&
+                            candidate.frame->output_width <= description.Width &&
+                            candidate.frame->output_height >= description.Height / 4U &&
+                            candidate.frame->output_height <= description.Height &&
+                            (candidate.frame->output_width < description.Width ||
+                             candidate.frame->output_height < description.Height) &&
+                            motion_desc.Width == description.Width * 2U &&
+                            motion_desc.Height == description.Height) {
+                            foveated_single_eye_candidates.push_back(candidate);
+                        }
+                    }
                 }
             }
+            const auto try_match_foveated = [&](std::vector<Candidate>& fov_candidates,
+                                                std::uint64_t eye_w,
+                                                std::uint64_t motion_tex_w,
+                                                bool single_eye) -> bool {
+                if (fov_candidates.size() != kDlssMotionVectorEyeCount) return false;
+                // Fixed-foveated upscalers (e.g. PureDark Skyrim VR / Fallout 4 VR)
+                // crop a central (sX * W_eye, sY * H_eye) window out of a full
+                // double-wide (2 * W_eye x H_eye) DRS motion/depth texture.
+                // Both eyes' full-eye vectors still live in [0..R_eye) and
+                // [R_eye..2*R_eye) x [0..R_h). Recover (R_eye, R_h) from the
+                // scale ratio and symmetric crop centers and verify they agree
+                // within 4 texels.
+                if (fov_candidates[0].frame->source_motion_x >
+                    fov_candidates[1].frame->source_motion_x) {
+                    std::swap(fov_candidates[0], fov_candidates[1]);
+                }
+                const auto& left_f = *fov_candidates[0].frame;
+                const auto& right_f = *fov_candidates[1].frame;
+                if (left_f.output_width != right_f.output_width ||
+                    left_f.output_height != right_f.output_height ||
+                    left_f.motion_width != right_f.motion_width ||
+                    left_f.motion_height != right_f.motion_height ||
+                    left_f.source_motion_x >= right_f.source_motion_x) {
+                    return false;
+                }
+                const double sx = static_cast<double>(left_f.output_width) /
+                    static_cast<double>(eye_w);
+                const double sy = static_cast<double>(left_f.output_height) /
+                    static_cast<double>(description.Height);
+                const double r_eye_scale = static_cast<double>(left_f.motion_width) / sx;
+                const double r_eye_sym = 0.5 * static_cast<double>(
+                    static_cast<std::uint64_t>(left_f.source_motion_x) +
+                    right_f.source_motion_x + left_f.motion_width);
+                const double r_h_scale = static_cast<double>(left_f.motion_height) / sy;
+                const double abs_scale_x = std::abs(static_cast<double>(left_f.scale_x));
+                const double abs_scale_y = std::abs(static_cast<double>(left_f.scale_y));
+                if (std::abs(r_eye_scale - r_eye_sym) > 4.0) return false;
+                const auto r_eye = static_cast<std::uint32_t>(std::lround(
+                    (abs_scale_x > 0.0 && std::abs(abs_scale_x - r_eye_scale) <= 4.0)
+                        ? abs_scale_x : r_eye_sym));
+                const auto r_h = static_cast<std::uint32_t>(std::lround(
+                    (abs_scale_y > 0.0 && std::abs(abs_scale_y - r_h_scale) <= 4.0)
+                        ? abs_scale_y : r_h_scale));
+                if (r_eye < left_f.motion_width ||
+                    static_cast<std::uint64_t>(r_eye) * 2U > motion_tex_w ||
+                    r_h < left_f.motion_height ||
+                    r_h > description.Height ||
+                    static_cast<std::uint64_t>(left_f.source_motion_x) * 2U + left_f.motion_width >=
+                        static_cast<std::uint64_t>(r_eye) * 2U ||
+                    static_cast<std::uint64_t>(right_f.source_motion_x) * 2U + right_f.motion_width <
+                        static_cast<std::uint64_t>(r_eye) * 2U ||
+                    static_cast<std::uint64_t>(right_f.source_motion_x) + right_f.motion_width >
+                        motion_tex_w) {
+                    return false;
+                }
+                candidates = std::move(fov_candidates);
+                eye_count = kDlssMotionVectorEyeCount;
+                packed_stereo = foveated_packed_stereo = true;
+                foveated_single_eye = single_eye;
+                foveated_render_eye_width = r_eye;
+                foveated_render_eye_height = r_h;
+                return true;
+            };
             if (horizontal_eye_candidates.size() >=
                     kDlssMotionVectorEyeCount) {
                 candidates = std::move(horizontal_eye_candidates);
@@ -2405,6 +2706,13 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
                 candidates = std::move(aligned_eye_candidates);
                 eye_count = kDlssMotionVectorEyeCount;
                 packed_stereo = aligned_packed_stereo = true;
+            } else if (horizontal_eye_candidates.empty() &&
+                       aligned_eye_candidates.empty()) {
+                if (!try_match_foveated(foveated_eye_candidates, half_width, description.Width, false) &&
+                    !has_exact_eye_candidate) {
+                    (void)try_match_foveated(
+                        foveated_single_eye_candidates, description.Width, description.Width * 2U, true);
+                }
             }
         }
 
@@ -2628,8 +2936,10 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
             }
             if (shared_stream) {
                 frame->previous_serial = frame->serial > 2 ? frame->serial - 2 : 0;
-                // Strict FSR retains its existing guides and queue waits.
-                if (!identity.strict) for (const auto& candidate : candidates) {
+                // Strict FSR (strict && !learn_from_order) retains its existing guides
+                // and queue waits; Hybrid (strict && learn_from_order) still needs the
+                // opposite-eye bridge so D3D12GuideComposer composes N->N-1->N-2.
+                if (!identity.strict || identity.learn_from_order) for (const auto& candidate : candidates) {
                     for (const auto& bridge : {candidate.frame, candidate.previous, candidate.older}) {
                         if (bridge && bridge->stream == chosen->stream &&
                             bridge->epoch == chosen->epoch && bridge->serial + 1 == chosen->serial &&
@@ -2640,6 +2950,9 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
             auto result = std::make_shared<DlssMotionVectorSet>();
             result->eye_count = 1;
             result->eyes[0] = std::move(frame);
+            result->eye_identity_exact = !untold && !shared_stream &&
+                candidates.size() == 2 &&
+                input_offset(*candidates[0].frame) != input_offset(*candidates[1].frame);
             if (alternate && alternate->stream != chosen->stream && synchronize(alternate)) {
                 result->alternate = std::move(alternate);
                 result->resolved_eye = eye;
@@ -2679,6 +2992,8 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
                 auto result = std::make_shared<DlssMotionVectorSet>();
                 result->eye_count = 1;
                 result->eyes[0] = candidates[static_cast<std::size_t>(eye)].frame;
+                result->eye_identity_exact =
+                    input_offset(*candidates[0].frame) != input_offset(*candidates[1].frame);
                 ++state.statistics.matched;
                 return result;
             }
@@ -2766,10 +3081,18 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
                 left->previous_serial = left->serial > 2 ? left->serial - 2 : 0;
                 right->previous_serial = right->serial > 2 ? right->serial - 2 : 0;
                 auto result = std::make_shared<DlssMotionVectorSet>();
-                result->eye_count = 2;
-                result->array_guides_in_eye_order = array_stereo;
-                result->eyes[0] = std::move(left);
-                result->eyes[1] = std::move(right);
+                if (packed_stereo && identity.both_eyes && (eye == 0 || eye == 1) &&
+                    identity.view_half < kDlssMotionVectorEyeCount) {
+                    auto frame = eye == 0 ? std::move(left) : std::move(right);
+                    frame->output_x = identity.view_half * frame->output_width;
+                    result->eye_count = 1;
+                    result->eyes[0] = std::move(frame);
+                } else {
+                    result->eye_count = 2;
+                    result->array_guides_in_eye_order = array_stereo;
+                    result->eyes[0] = std::move(left);
+                    result->eyes[1] = std::move(right);
+                }
                 ++state.statistics.matched;
                 return result;
             }
@@ -2821,6 +3144,12 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
                 return {};
             }
             if (!*order) std::swap(candidates[0], candidates[1]);
+        } else if (foveated_packed_stereo) {
+            std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+                if (a.frame->source_motion_x != b.frame->source_motion_x)
+                    return a.frame->source_motion_x < b.frame->source_motion_x;
+                return a.first_publication < b.first_publication;
+            });
         } else {
             std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
                 const auto ao = input_offset(*a.frame), bo = input_offset(*b.frame);
@@ -2832,27 +3161,74 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
         auto result = std::make_shared<DlssMotionVectorSet>();
         result->eye_count = eye_count;
         result->array_guides_in_eye_order = array_stereo;
-        for (std::uint32_t eye = 0; eye < eye_count; ++eye) {
-            if (packed_stereo) {
-                auto frame = std::make_shared<DlssMotionVectorFrame>(*candidates[eye].frame);
-                if (aligned_packed_stereo) {
-                    // The final packed color uses the unpadded eye viewport.
-                    // Crop the same right/bottom fraction of the native guide;
-                    // retaining its whole extent would scale motion incorrectly.
-                    frame->placed = frame->alignment_cropped = true;
-                    frame->placed_motion_rect = {static_cast<float>(frame->motion_x),
-                        static_cast<float>(frame->motion_y),
-                        static_cast<float>(double(frame->motion_width) * (description.Width / 2U) / frame->output_width),
-                        static_cast<float>(double(frame->motion_height) * description.Height / frame->output_height)};
-                    frame->output_width = static_cast<std::uint32_t>(description.Width / 2U);
-                    frame->output_height = description.Height;
+        result->foveated_packed_match = foveated_packed_stereo;
+        result->eye_identity_exact = direct_match || foveated_single_eye;
+        const auto build_packed_eye = [&](std::uint32_t source_eye, std::uint32_t output_half) {
+            auto frame = std::make_shared<DlssMotionVectorFrame>(*candidates[source_eye].frame);
+            if (aligned_packed_stereo) {
+                // The final packed color uses the unpadded eye viewport.
+                // Crop the same right/bottom fraction of the native guide;
+                // retaining its whole extent would scale motion incorrectly.
+                frame->placed = frame->alignment_cropped = true;
+                frame->placed_motion_rect = {static_cast<float>(frame->motion_x),
+                    static_cast<float>(frame->motion_y),
+                    static_cast<float>(double(frame->motion_width) * (description.Width / 2U) / frame->output_width),
+                    static_cast<float>(double(frame->motion_height) * description.Height / frame->output_height)};
+                frame->output_width = static_cast<std::uint32_t>(description.Width / 2U);
+                frame->output_height = description.Height;
+            } else if (foveated_packed_stereo) {
+                const std::uint32_t orig_motion_w = frame->motion_width;
+                const std::uint32_t orig_motion_h = frame->motion_height;
+                const std::uint64_t expected_packed_width = foveated_single_eye
+                    ? description.Width * 2U : description.Width;
+                frame->output_width = foveated_single_eye
+                    ? static_cast<std::uint32_t>(description.Width)
+                    : static_cast<std::uint32_t>(description.Width / 2U);
+                frame->output_height = description.Height;
+                frame->output_y = 0;
+                frame->motion_x = source_eye * foveated_render_eye_width;
+                frame->motion_y = 0;
+                frame->motion_width = foveated_render_eye_width;
+                frame->motion_height = foveated_render_eye_height;
+                if (frame->depth && frame->depth_width == orig_motion_w &&
+                    frame->depth_height == orig_motion_h) {
+                    const auto depth_desc = frame->depth->GetDesc();
+                    if (depth_desc.Width == expected_packed_width &&
+                        depth_desc.Height == description.Height) {
+                        frame->depth_x = source_eye * foveated_render_eye_width;
+                        frame->depth_y = 0;
+                        frame->depth_width = foveated_render_eye_width;
+                        frame->depth_height = foveated_render_eye_height;
+                    }
                 }
-                // Each mono producer uses local coordinates. Only the resolved
-                // XR join maps color to its half; native input rects stay intact.
-                frame->output_x = eye * frame->output_width;
-                result->eyes[eye] = std::move(frame);
+            }
+            // Each mono producer uses local coordinates. Only the resolved
+            // XR join maps color to its half; native input rects stay intact.
+            frame->output_x = output_half * frame->output_width;
+            return frame;
+        };
+        if (foveated_single_eye) {
+            result->eye_count = 1;
+            result->eyes[0] = build_packed_eye(static_cast<std::uint32_t>(eye), 0U);
+            ++state.statistics.matched;
+            return result;
+        }
+        if (packed_stereo && identity.both_eyes && (eye == 0 || eye == 1) &&
+            identity.view_half < eye_count) {
+            // Two per-eye double-wide swapchains each projecting one horizontal
+            // half (e.g. OpenComposite Fallout 4 VR), with two half-width DLSS
+            // streams: return this eye's single guide placed on its half so the
+            // 1-view synthesizer sees eye_count == 1.
+            result->eye_count = 1;
+            result->eyes[0] = build_packed_eye(static_cast<std::uint32_t>(eye), identity.view_half);
+            ++state.statistics.matched;
+            return result;
+        }
+        for (std::uint32_t slot_eye = 0; slot_eye < eye_count; ++slot_eye) {
+            if (packed_stereo) {
+                result->eyes[slot_eye] = build_packed_eye(slot_eye, slot_eye);
             } else {
-                result->eyes[eye] = candidates[eye].frame;
+                result->eyes[slot_eye] = candidates[slot_eye].frame;
             }
         }
         ++state.statistics.matched;
@@ -3044,6 +3420,48 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_luke_alternating_guides(
         return result;
     } catch (...) {
         report_dlss_motion_vector_status(DlssMotionVectorStatus::invalid_input);
+        return {};
+    }
+}
+
+std::shared_ptr<const DlssMotionVectorFrame> resolve_latest_submitted_dlss_guide(
+    ID3D12CommandQueue* consumer_queue,
+    ID3D12Device* canonical_consumer_device) noexcept {
+    try {
+        if (!g_tracking_enabled.load(std::memory_order_acquire) ||
+            consumer_queue == nullptr) return {};
+        auto& state = registry();
+        std::scoped_lock lock(state.mutex);
+        const auto is_ready = [&](const std::shared_ptr<const DlssMotionVectorFrame>& frame) -> bool {
+            if (!frame || !frame->depth || !frame->motion_vectors) return false;
+            if (frame->producer_command_list != nullptr) return false;
+            if (same_identity(frame->producer_queue.Get(), consumer_queue)) return true;
+            if (!frame->producer_fence || frame->producer_fence_value == 0) return false;
+            if (same_device(frame->producer_fence.Get(), consumer_queue)) return true;
+            if (canonical_consumer_device && frame->producer_fence_device &&
+                d3d_owner::same(frame->producer_fence_device.Get(), canonical_consumer_device)) {
+                return true;
+            }
+            return false;
+        };
+        std::shared_ptr<const DlssMotionVectorFrame> best;
+        const auto consider = [&](const std::shared_ptr<const DlssMotionVectorFrame>& frame) {
+            if (!is_ready(frame)) return;
+            if (!best || frame->publication > best->publication) best = frame;
+        };
+        for (const auto& [unused_stream_id, stream] : state.streams) {
+            static_cast<void>(unused_stream_id);
+            consider(stream.latest);
+            consider(stream.previous);
+            consider(stream.previous2);
+            for (auto it = stream.luke_origin_history.rbegin();
+                 it != stream.luke_origin_history.rend(); ++it) {
+                if (best && (*it) && (*it)->publication <= best->publication) break;
+                consider(*it);
+            }
+        }
+        return best;
+    } catch (...) {
         return {};
     }
 }

@@ -2,6 +2,9 @@
 // transport functions, not a second public API layer. Per-session Dispatch is
 // cloned: instance discovery and other runtimes retain their original table.
 std::shared_ptr<SessionState> private_chain_owner(XrSwapchain handle) {
+    // Reached from ~SessionState during g_sessions' static teardown (UEVR
+    // exits without xrDestroySession) via the overlay's swapchain destroy.
+    if(!registries_live())return {};
     std::scoped_lock lock(g_state_mutex);
     for(auto& [key,state]:g_sessions)
         if(state->private_runtime && state->private_runtime->owns(handle))return state;
@@ -86,6 +89,17 @@ HRESULT install_private_runtime(const std::shared_ptr<SessionState>& state) {
     // The endpoint owns D3D images. A session still on a non-D3D binding (a
     // Vulkan session the bridge declined, OpenGL) has no device for it: pass
     // the valid runtime session through instead of failing xrCreateSession.
+#if !defined(_WIN64)
+    // 0.2 V576 (extended in v1275 to allow Vulkan): the 32-bit layer bridges
+    // D3D11 and Vulkan (promoted to D3D12). Leave any unbridged non-D3D
+    // session (e.g. OpenGL or a Vulkan session the bridge declined) unbound
+    // and pass through rather than failing xrCreateSession under Independent pacing.
+    if(state->graphics_binding!=SessionGraphicsBinding::d3d11 &&
+        state->graphics_binding!=SessionGraphicsBinding::d3d12) {
+        state->independent_pacing=false;
+        return S_FALSE;
+    }
+#endif
     if(state->graphics_binding!=SessionGraphicsBinding::d3d11 &&
         state->graphics_binding!=SessionGraphicsBinding::d3d12)return state->independent_pacing?E_NOTIMPL:S_FALSE;
     state->uevr_application=GetModuleHandleW(L"UEVRBackend.dll")!=nullptr;
@@ -93,8 +107,9 @@ HRESULT install_private_runtime(const std::shared_ptr<SessionState>& state) {
     xrfg::PrivateOpenXrRuntime::Options options;
     options.independent_pacing=state->independent_pacing;
     options.director_enabled=state->menu_enabled && xrfg::embedded::snapshot().desired.pacing_mode!=0;
-    options.clean_bypass=all_image_effects_off();
-    options.share_source_native_sink=original->pimax_runtime;
+    options.clean_bypass=all_image_effects_off(*state);
+    options.share_source_native_sink=true;
+    options.hold_shared_sink_until_end=original->pimax_runtime;
     options.capacity=xrfg::embedded::snapshot().desired.increase_buffer?3:2;
     options.adaptive_buffer=original->steamvr_runtime;
     options.native_frame_contract=original->steamvr_runtime;

@@ -125,8 +125,8 @@ struct Window {
             const int pct = std::clamp(int(std::lround(next_scale * 100.F)), 85, 150);
             if (pct == desktop_font_percent) return;
             desktop_font_percent = pct;
-            const auto text = std::to_wstring(pct);
-            WritePrivateProfileStringW(L"tray", L"desktop_font_scale", text.c_str(), global_configuration_path().c_str());
+            static_cast<void>(set_configuration_key(
+                global_configuration_path(), "tray", "desktop_font_scale", std::to_string(pct)));
         };
         options.desktop_profile_header=[&](SettingsWidgetState& ui){return render_desktop_profile_picker(profiles,ui,selection,current_snapshot.connected,desktop_scale);};
         options.desktop_profile_banner=[&](const Snapshot& st,float width,float& height){render_desktop_profile_banner(profiles,st.connected,width,height,desktop_scale);};
@@ -236,7 +236,7 @@ bool show_settings_window(HWND owner) noexcept {
             cls.lpszClassName = kClassName;
             if (!RegisterClassExW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
             auto candidate = std::make_unique<Window>();
-            const auto title=L"OFXR-BRIDGE 0.4.0 (v"+std::to_wstring(XRFG_IMPLEMENTATION_VERSION)+L") - Settings";
+            const auto title=L"OFXR-BRIDGE 0.5.0 (v"+std::to_wstring(XRFG_IMPLEMENTATION_VERSION)+L") - Settings";
             RECT frame{0, 0, 1160, 840};
             AdjustWindowRectEx(&frame, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_APPWINDOW);
             const HWND handle = CreateWindowExW(WS_EX_APPWINDOW, kClassName,

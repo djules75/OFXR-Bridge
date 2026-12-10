@@ -23,7 +23,7 @@ static int status_json_tests() {
     {
         StatusInputs idle;
         idle.armed = true;
-        idle.build = 1185;
+        idle.build = 1301;
         idle.updated = "2026-10-28T09:12:03.512Z";
         const std::string without = build_status_json(idle);
         StatusInputs running = idle;
@@ -52,7 +52,7 @@ static int status_json_tests() {
             !contains(without, "\"rife_backend\": null,") ||
             !contains(without, "\"output_fps\": null,") ||
             !contains(without, "\"latency_ms\": null,") ||
-            !contains(without, "\"build\": 1185") ||
+            !contains(without, "\"build\": 1301") ||
             !contains(without, "\"updated\": \"2026-10-28T09:12:03.512Z\"") ||
             !contains(with, "\"paused\": true,") || !contains(with, "\"multiplier\": 3,") ||
             !contains(with, "\"generating\": true,") ||
@@ -114,7 +114,54 @@ static int status_json_tests() {
             return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
         }
     }
-    std::cout<<"status.json configured and effective2X/3X/4X, fallback and rates PASS\n";
+    {
+        // Phase-locked 1.0 s schedule: Windows 15.625 ms tick overshoot plus
+        // disk flush latency must not accumulate drift over time.
+        StatusSchedule schedule;
+        std::int64_t now_ms = 10'000;
+        unsigned delay = schedule.start(now_ms, now_ms + 7);
+        if (delay != 993U || schedule.next_due_ms != 11'000) {
+            std::cerr << "status.json start delay did not absorb initial write time\n";
+            return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+        }
+        now_ms += 7;
+        for (int step = 1; step <= 60; ++step) {
+            // Simulate a coarse 15.625 ms timer tick waking 1..15 ms late, plus
+            // 6 ms spent in MoveFileExW(..., MOVEFILE_WRITE_THROUGH).
+            const std::int64_t wake_ms = now_ms + delay + (step % 15);
+            const std::int64_t after_ms = wake_ms + 6;
+            const std::int64_t target_ms = 10'000 + static_cast<std::int64_t>(step) * 1000;
+            if (wake_ms < target_ms || wake_ms > target_ms + 15) {
+                std::cerr << "status.json schedule drifted from 1.0 s grid at step " << step
+                          << " (wake=" << wake_ms << ", target=" << target_ms << ")\n";
+                return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+            }
+            delay = schedule.next_delay(wake_ms, after_ms);
+            now_ms = after_ms;
+        }
+        // Slightly early wake (-3 ms, 0 ms write) schedules 1003 ms back to grid.
+        StatusSchedule early;
+        static_cast<void>(early.start(1000, 1000));
+        if (early.next_delay(1997, 1997) != 1003U || early.next_due_ms != 3000) {
+            std::cerr << "status.json early wake did not preserve 1.0 s phase\n";
+            return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+        }
+        // Sleep/stall past a full interval re-anchors cleanly without bursting.
+        StatusSchedule stalled;
+        static_cast<void>(stalled.start(1000, 1000));
+        if (stalled.next_delay(7250, 7255) != 995U || stalled.next_due_ms != 8250) {
+            std::cerr << "status.json sleep recovery did not re-anchor cleanly\n";
+            return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+        }
+        // A write that itself outlives the next grid point must not double-write.
+        StatusSchedule slow_write;
+        static_cast<void>(slow_write.start(1000, 1000));
+        if (slow_write.next_delay(2005, 3050) != 1000U || slow_write.next_due_ms != 4050) {
+            std::cerr << "status.json slow write did not avoid back-to-back burst\n";
+            return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+        }
+    }
+    std::cout<<"status.json configured and effective2X/3X/4X, fallback, schedule and rates PASS\n";
     return 0;
 }
 
@@ -246,6 +293,16 @@ int main(int argc,char** argv) {
     if(runtime_keybinds(release_defaults)[xrfg::KeybindAction::fps_counter]!=xrfg::KeybindChord{0,0x75})return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
     hidden_counter.fps_counter_hotkey="ctrl+f6";
     if(parse_settings(serialize_settings(hidden_counter)).fps_counter_hotkey!="ctrl+f6")return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+    if (release_defaults.desktop_font_scale != 100) return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+    {
+        auto scaled = release_defaults;
+        scaled.desktop_font_scale = 125;
+        if (parse_settings(serialize_settings(scaled)).desktop_font_scale != 125 ||
+            parse_settings("[tray]\ndesktop_font_scale=50\n").desktop_font_scale != 85 ||
+            parse_settings("[tray]\ndesktop_font_scale=300\n").desktop_font_scale != 150 ||
+            parse_settings("[tray]\ndesktop_font_scale=bad\n").desktop_font_scale != 100)
+            return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+    }
     if (release_defaults.backend != FlowBackend::nvidia ||
         release_defaults.nvidia_preset != NvidiaPerformancePreset::medium ||
         release_defaults.nvidia_input_scale != NvidiaInputScale::half ||
@@ -639,6 +696,38 @@ int main(int argc,char** argv) {
                   << replaced_while_loaded << " kept=" << kept_while_loaded
                   << " cleaned=" << cleaned_after_release << '\n';
         return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+    }
+
+    // Fresh copy, repeat copy, overwrite, and error preservation on missing source.
+    {
+        const auto copy_dir = std::filesystem::temp_directory_path() /
+            (L"ofxr-runtime-copy-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                std::to_wstring(GetTickCount64()));
+        const auto missing_src = copy_dir / L"missing.dll";
+        const auto copy_src = copy_dir / L"src.dll";
+        const auto copy_dst = copy_dir / L"dst" / L"layer.dll";
+        SetLastError(ERROR_SUCCESS);
+        const bool missing_ok = install_runtime_layer_dll(missing_src, copy_dst);
+        const DWORD missing_err = GetLastError();
+        write_file(copy_src, "payload-v1");
+        const bool fresh_ok = install_runtime_layer_dll(copy_src, copy_dst) &&
+            read_file(copy_dst) == "payload-v1";
+        const bool repeat_ok = install_runtime_layer_dll(copy_src, copy_dst) &&
+            read_file(copy_dst) == "payload-v1";
+        write_file(copy_src, "payload-v2-updated");
+        const bool overwrite_ok = install_runtime_layer_dll(copy_src, copy_dst) &&
+            read_file(copy_dst) == "payload-v2-updated";
+        cleanup_error.clear();
+        std::filesystem::remove_all(copy_dir, cleanup_error);
+        if (missing_ok ||
+            (missing_err != ERROR_FILE_NOT_FOUND && missing_err != ERROR_PATH_NOT_FOUND) ||
+            !fresh_ok || !repeat_ok || !overwrite_ok) {
+            std::cerr << "runtime DLL copy/error-preservation failed: missing_ok="
+                      << missing_ok << " missing_err=" << missing_err
+                      << " fresh=" << fresh_ok << " repeat=" << repeat_ok
+                      << " overwrite=" << overwrite_ok << '\n';
+            return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+        }
     }
 
     // Complete helper staging is file-only: never load or register a runtime.

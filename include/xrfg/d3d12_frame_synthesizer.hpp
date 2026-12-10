@@ -192,6 +192,7 @@ struct D3D12NvidiaOpticalFlowOptions {
     bool ofr{}; // AER reconstruction, using the ordinary optical-flow outputs
     bool ofr_swap{}; // newer logical eye: right by default, left when swapped
     bool rife_async{}; // dedicated producer/consumer queues only; owned FIFO work
+    bool retain_native_outputs{}; // keep DLSS-G output textures warm across Auto multiplier steps
 };
 
 // The fraction submit_pair actually generates at for the one it is given:
@@ -230,6 +231,9 @@ void set_hybrid_depth_search(bool enabled) noexcept;
 // mask. Off by default; off, none of its passes run.
 void set_hybrid_hud_fix(bool enabled) noexcept;
 [[nodiscard]] bool hybrid_hud_fix_enabled() noexcept;
+void set_hybrid_hud_tuning(int strength, int margin) noexcept;
+[[nodiscard]] int hybrid_hud_strength() noexcept;
+[[nodiscard]] int hybrid_hud_margin() noexcept;
 
 struct D3D12ExtraSynthetic {
     std::uint32_t destination_index{};
@@ -399,6 +403,9 @@ public:
 
     [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Fence> submission_fence(
         const D3D12FrameSynthesisTicket& ticket) noexcept;
+
+    [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Fence> pending_submission_fence(
+        std::uint64_t* value) const noexcept;
 
 
     [[nodiscard]] HRESULT wait_for_idle() noexcept;

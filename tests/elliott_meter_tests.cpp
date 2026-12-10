@@ -61,15 +61,18 @@ int main(int argc,char** argv){try{
     b.game_pid=7;b.count=51;b.index=0;b.phase=autonomous::BenchmarkPhase::applying;
     check(elliott_benchmark_text(bench,1000)=="Test 1/51 | applying settings","applying settings has progress without a fictitious countdown");
     b.phase=autonomous::BenchmarkPhase::running;b.started_ms=1000;
-    check(elliott_benchmark_text(bench,2000)=="Test 1/51 | settling | 6.5s left","settling countdown uses the applied trial start");
-    check(elliott_benchmark_text(bench,3500)=="Test 1/51 | measuring | 5.0s left","measuring phase starts exactly at 2.5 seconds");
-    check(elliott_benchmark_text(bench,9500)=="Test 1/51 | measuring | 0.0s left","late controller never produces negative remaining time");
+    check(elliott_benchmark_text(bench,2000)=="Test 1/51 | settling | 9.0s left","settling countdown uses the 10s trial duration");
+    check(elliott_benchmark_text(bench,3500)=="Test 1/51 | measuring | 7.5s left","measuring phase starts exactly at 2.5 seconds");
+    check(elliott_benchmark_text(bench,11500)=="Test 1/51 | measuring | 0.0s left","late controller never produces negative remaining time");
     unsigned bench_rows{};auto bench_pixels=rasterize_elliott_meter(bench,1000,false,false,&bench_rows);
     check(bench_rows>rows && bench_rows<=512 && bench_pixels!=pixels,"benchmark progress adds a visible row inside the existing surface");
     b.index=64;b.count=65;
-    check(elliott_benchmark_text(bench,3500)=="Test 65/65 | measuring | 5.0s left","full matrix index64 is displayed as test65");
+    check(elliott_benchmark_text(bench,3500)=="Test 65/65 | measuring | 7.5s left","full matrix index64 is displayed as test65");
     b.phase=autonomous::BenchmarkPhase::complete;bench.desired.afw_only=true;
-    check(elliott_benchmark_text(bench,3500)=="Tests complete | restart game: Frame Reconstruction only","AFW-only restart warning remains visible in the headset meter");
+    check(elliott_benchmark_text(bench,3500)=="Tests complete","Stereo game never shows Frame Reconstruction only restart warning");
+    bench.runtime.luke_detected=true;
+    check(elliott_benchmark_text(bench,3500)=="Tests complete | restart game: Frame Reconstruction only","OSR-only restart warning remains visible when reconstruction source is attached");
+    bench.runtime.luke_detected=false;
     b.phase=autonomous::BenchmarkPhase::stopped;
     check(elliott_benchmark_text(bench,3500).empty(),"Stop removes the progress row");
     b.phase=autonomous::BenchmarkPhase::running;b.game_pid=8;
@@ -86,7 +89,7 @@ int main(int argc,char** argv){try{
     const auto count=[](const auto& p,unsigned color){return std::count(p.begin(),p.end(),color);};
     const auto count_top=[](const auto& p,unsigned color){return std::count(p.begin(),p.begin()+std::min<std::size_t>(p.size(),1024*206),color);};
     check(count(good,green)>100 && count(good,red)==0,"working OFXR label and counters must be green");
-    auto aer=active;aer.desired.ofr_enabled=true;
+    auto aer=active;aer.desired.ofr_enabled=true;aer.desired.backend=2;
     check(!autonomous::interface_aer_active(aer,now),"enabled checkbox and ordinary FPS cannot prove AER reconstruction");
     check(autonomous::interface_aer_text(aer,now).find("NO CONFIRMED OUTPUT")!=std::string::npos,"missing proof is explicit");
     check(count_top(rasterize_elliott_meter(aer,now,false,false),red)>0,"ordinary generation cannot keep AER meter all green");
@@ -209,6 +212,43 @@ int main(int argc,char** argv){try{
         "default OSR outside Luke must be not applicable");
     auto idle=active;idle.runtime.telemetry.generating=false;
     check(count(rasterize_elliott_meter(idle,now,false,false),red)>100,"non-generating meter red");
+    {
+        auto hybrid_fb=active;
+        hybrid_fb.desired.frame_generation=3;
+        hybrid_fb.runtime.generation_mode=3;
+        hybrid_fb.runtime.motion_source=1;
+        hybrid_fb.runtime.generation_state=autonomous::GenerationState::missing_motion;
+        hybrid_fb.runtime.frame_multiplier=2;
+        check(autonomous::interface_state_text(hybrid_fb)=="Fallback",
+            "Hybrid without vectors reports Fallback status");
+        const auto fb_pixels=rasterize_elliott_meter(hybrid_fb,now,false,false);
+        const auto count_header=[](const auto& p,unsigned color){return std::count(p.begin(),p.begin()+1024*50,color);};
+        const auto count_numbers=[](const auto& p,unsigned color){return std::count(p.begin()+1024*50,p.begin()+1024*206,color);};
+        const auto count_bottom=[](const auto& p,unsigned color){return std::count(p.begin()+1024*206,p.end(),color);};
+        check(count_numbers(fb_pixels,green)>100 && count_top(fb_pixels,red)==0,
+            "Hybrid fallback keeps FPS and timing numbers green");
+        check(count_header(fb_pixels,yellow)>50 && count_header(fb_pixels,red)==0,
+            "Hybrid fallback header status is orange/warn");
+        check(count_bottom(fb_pixels,yellow)>50 && count_bottom(fb_pixels,red)==0,
+            "Hybrid fallback displays an orange missing-vectors warning line");
+        auto hybrid_fb_idle=hybrid_fb;hybrid_fb_idle.runtime.telemetry.generating=false;
+        check(count_numbers(rasterize_elliott_meter(hybrid_fb_idle,now,false,false),red)>100,
+            "non-generating Hybrid fallback turns red");
+        auto hybrid_fb_nr_wait=hybrid_fb;hybrid_fb_nr_wait.desired.nr_enabled=true;hybrid_fb_nr_wait.runtime.nr_running=false;
+        check(count_numbers(rasterize_elliott_meter(hybrid_fb_nr_wait,now,false,false),red)>100,
+            "Hybrid fallback still respects required optional stage readiness");
+        auto aer_hybrid_fb=aer;
+        aer_hybrid_fb.desired.ofr_enabled=true;aer_hybrid_fb.desired.enabled=true;
+        aer_hybrid_fb.desired.frame_generation=3;aer_hybrid_fb.runtime.generation_mode=3;
+        aer_hybrid_fb.runtime.motion_source=1;
+        aer_hybrid_fb.runtime.generation_state=autonomous::GenerationState::missing_motion;
+        aer_hybrid_fb.runtime.ofr_evidence.outputs=12;aer_hybrid_fb.runtime.ofr_evidence.last_output_ms=now;
+        aer_hybrid_fb.runtime.ofr_evidence.last_bypass_ms=0;
+        const auto aer_fb_pixels=rasterize_elliott_meter(aer_hybrid_fb,now,false,false);
+        check(count_numbers(aer_fb_pixels,green)>100 && count_top(aer_fb_pixels,red)==0 &&
+            count_header(aer_fb_pixels,yellow)>50 && count_bottom(aer_fb_pixels,yellow)>50,
+            "AER Hybrid fallback keeps numbers green with orange header and warning");
+    }
     auto disabled=active;disabled.desired.enabled=false;
     check(count_top(rasterize_elliott_meter(disabled,now,false,false),green)==0,"disabled generation header not green; valid reconstruction state is independent");
     auto neural=active;neural.desired.nr_enabled=true;
@@ -237,6 +277,14 @@ int main(int argc,char** argv){try{
     check(autonomous::interface_state_text(osr_only)=="OSR" && !autonomous::interface_generation_active(osr_only) &&
         count(rasterize_elliott_meter(osr_only,now,false,false),green)>100,
         "OSR-only reconstruction is active without claiming OFXR frame generation");
+    auto fov_only=active;fov_only.desired.enabled=false;fov_only.desired.afw_mode=0;fov_only.desired.foveated_enabled=true;
+    fov_only.runtime.telemetry.generating=false;fov_only.runtime.generation_state=autonomous::GenerationState::paused;
+    fov_only.runtime.foveated_layer_loaded=true;fov_only.runtime.foveated_active=true;fov_only.runtime.foveated_fallback=false;
+    check(autonomous::interface_state_text(fov_only)=="Foveated DLSS" && !autonomous::interface_generation_active(fov_only),
+        "Foveated-only label identifies standalone Foveated DLSS when frame generation is off");
+    check(count_top(rasterize_elliott_meter(fov_only,now,false,false),green)>100 &&
+        count_top(rasterize_elliott_meter(fov_only,now,false,false),red)==0,
+        "Foveated DLSS alone is green even when frame generation is off");
     afw_only.desired.enabled=true;afw_only.runtime.pacing_mode=autonomous::kAfwOnlyPacingMode;
     check(count(rasterize_elliott_meter(afw_only,now,false,false),red)==0,"startup AFW-only bypass is also green");
     afw_only.runtime.afw_running=false;
@@ -255,6 +303,19 @@ int main(int argc,char** argv){try{
     }
     check(rasterize_elliott_meter(s,1000,false,true)!=pixels,"UNORM linear palette conversion");
     check(rasterize_elliott_meter(s,1000,true,false)!=pixels,"BGRA channels supported");
+    {
+        auto with_res=s;
+        check(autonomous::interface_resolution_text(with_res).empty(),"missing eye extent hides resolution line");
+        with_res.runtime.eye_width=3840;with_res.runtime.eye_height=3600;
+        check(autonomous::interface_resolution_text(with_res)=="3840x3600 / eye","per-eye resolution formatting");
+        unsigned res_rows{};
+        const auto res_pixels=rasterize_elliott_meter(with_res,1000,false,false,&res_rows);
+        check(res_rows==rows+22 && res_pixels!=pixels,"per-eye resolution adds one diagnostic row to the wide meter");
+        auto res_changed=with_res;res_changed.runtime.eye_width=2880;res_changed.runtime.eye_height=2700;
+        check(rasterize_elliott_meter(res_changed,1000,false,false)!=res_pixels,"changing per-eye resolution updates wide meter pixels");
+        with_res.connected=false;
+        check(autonomous::interface_resolution_text(with_res).empty(),"disconnected snapshot hides resolution line");
+    }
     if(argc>1){auto preview=rasterize_elliott_meter(gpu_sample,1000,false,false,&bench_rows);
         std::ofstream out(argv[1],std::ios::binary);out<<"P6\n1024 "<<bench_rows<<"\n255\n";
         for(unsigned i=0;i<1024*bench_rows;++i){char rgb[]{char(preview[i]),char(preview[i]>>8),char(preview[i]>>16)};out.write(rgb,3);}}

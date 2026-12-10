@@ -451,6 +451,23 @@ static int independent_source_admission_test() {
     xr_ok(wait_for_independent_source_budget(*state),"first source must bootstrap a re-enabled generator");
     state->presenter_active=true;
     check(wait_for_independent_source_budget(*state)==XR_ERROR_SESSION_NOT_RUNNING,"shutdown wakes source admission");
+    // Active-session presenter demotion (e.g. Theater Mode / loading bypass)
+    // must wake blocked source admission with XR_SUCCESS instead of
+    // XR_ERROR_SESSION_NOT_RUNNING, and must reset the source clock.
+    state->presenter_stop_requested=false;state->presenter_demoting=false;state->presenter_active=true;
+    state->synthesis_busy=true;state->independent_completion_busy=true;
+    {std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+     state->independent_source_clock.claim(1'000'000'000LL,11'111'111LL,3);
+     state->independent_source_clock.postpone(500'000'000LL);}
+    auto demoted=std::async(std::launch::async,[&]{return wait_for_independent_source_budget(*state);});
+    const bool demoted_blocked=demoted.wait_for(25ms)==std::future_status::timeout;
+    stop_continuous_presenter(state,false);
+    const bool demoted_resumed=demoted.wait_for(500ms)==std::future_status::ready;
+    check(demoted_blocked && demoted_resumed,"demotion must wake blocked source admission");
+    xr_ok(demoted.get(),"active-session presenter demotion must not return XR_ERROR_SESSION_NOT_RUNNING");
+    {std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+     check(state->independent_source_clock.claim(1'000'000'000LL,11'111'111LL,3)==1'000'000'000LL,
+         "presenter demotion must reset independent_source_clock");}
     std::puts("INDEPENDENT_SOURCE_BUDGET two unfinished batches; completed/native-held outputs ignored; GPU progress and FG-off release source PASS");
     return 0;
 }
@@ -1127,10 +1144,20 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
         auto disabled=xrfg::autonomous::snapshot().desired;
         disabled.enabled=false;disabled.afw_mode=0;disabled.nr_enabled=false;disabled.r19_camera=true;
         check(xrfg::autonomous::request(disabled),"all image effects off");xrfg::autonomous::apply_runtime_settings();
-        check(all_image_effects_off() && !blackbar_gate(*session),"all-off disables prediction correction despite stored camera preference");
+        check(all_image_effects_off(*session) && !blackbar_gate(*session),"all-off disables prediction correction despite stored camera preference");
+        disabled.afw_mode=3;
+        check(xrfg::autonomous::request(disabled),"saved afw_mode on non-Luke session stays all-off");xrfg::autonomous::apply_runtime_settings();
+        session->luke_afw_enabled=false;session->menu_enabled=false;
+        check(all_image_effects_off(*session) && private_clean_presentation(*session),"non-Luke session ignores stored afw_mode for clean bypass");
+        session->uevr_osr_active.store(true,std::memory_order_release);
+        check(!all_image_effects_off(*session) && !private_clean_presentation(*session),"active UEVR OSR is an image effect and disables clean bypass");
+        session->uevr_osr_active.store(false,std::memory_order_release);
+        session->luke_afw_enabled=true;
+        check(!all_image_effects_off(*session),"Luke session honors afw_mode as active image effect");
+        session->luke_afw_enabled=false;disabled.afw_mode=0;
         disabled.nr_enabled=true;
         check(xrfg::autonomous::request(disabled),"NR-only is not all-off");xrfg::autonomous::apply_runtime_settings();
-        check(!all_image_effects_off(),"NR remains a real image effect while FG is disabled");
+        check(!all_image_effects_off(*session),"NR remains a real image effect while FG is disabled");
         std::puts("OFR shipping controls, effective engine, camera endpoints and physical pacing PASS");return 0;
     }
     if(route=="reconstruction-controls") {
@@ -1221,6 +1248,86 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
         check(build_afw_terminal_submission(&end,original,produced,legacy,legacy_snapshot) &&
             legacy_snapshot.layers[0].views[1].pose.position.x==1,"absent OSR receipt preserves the existing AFW/pass-through metadata");
         std::puts("OSR fresh/held terminal metadata, unchanged source/orientation/FOV/time and legacy PASS");return 0;
+    }
+    if(route=="status-multiplier-contract") {
+        const auto startup_ini=current_layer_directory()/L"ofxr_bridge.ini";
+        struct StartupRestore {
+            std::filesystem::path p;bool existed{};std::string bytes;
+            StartupRestore(std::filesystem::path path):p(path),existed(std::filesystem::exists(path)) {
+                if(existed){std::ifstream f(p,std::ios::binary);bytes.assign(std::istreambuf_iterator<char>(f),{});}
+            }
+            ~StartupRestore(){if(existed){std::ofstream f(p,std::ios::binary);f<<bytes;}else{std::error_code e;std::filesystem::remove(p,e);}WritePrivateProfileStringW(nullptr,nullptr,nullptr,p.c_str());}
+        } startup_restore(startup_ini);
+        xrfg_fixture::ControlProfile profile(true);
+        auto desired=xrfg::autonomous::snapshot().desired;
+        desired.advanced_mode=true;desired.independent_pacing=true;desired.enabled=true;
+        xrfg::autonomous::select_generation(desired,3,0);desired.hybrid_backend=0;desired.frame_multiplier=3;
+        check(xrfg::autonomous::request(desired),"Independent Hybrid 3X startup request");
+        xrfg::autonomous::apply_runtime_settings();
+        Fixture f(true);f.independent_mode=true;f.transport->stop();f.transport.reset();f.throttled=false;f.expected_views=2;f.unblock();
+        auto dispatch=std::make_shared<Dispatch>();dispatch->instance=reinterpret_cast<XrInstance>(1);
+        dispatch->steamvr_runtime=true;
+        dispatch->get_instance_proc_addr=+[](XrInstance,const char*,PFN_xrVoidFunction* out)->XrResult{*out=nullptr;return XR_ERROR_FUNCTION_UNSUPPORTED;};
+        dispatch->create_session=+[](XrInstance,const XrSessionCreateInfo*,XrSession* out)->XrResult{*out=reinterpret_cast<XrSession>(2);return XR_SUCCESS;};
+        dispatch->destroy_session=+[](XrSession)->XrResult{return XR_SUCCESS;};
+        dispatch->wait_frame=Fixture::wait;dispatch->begin_frame=Fixture::begin;dispatch->end_frame=Fixture::end;
+        dispatch->create_swapchain=Fixture::create;dispatch->destroy_swapchain=Fixture::destroy;dispatch->enumerate_swapchain_images=Fixture::enumerate;
+        dispatch->acquire_swapchain_image=Fixture::acquire;dispatch->wait_swapchain_image=Fixture::wait_image;dispatch->release_swapchain_image=Fixture::release;dispatch->convert_time_to_qpc=Fixture::to_qpc;
+        {std::scoped_lock lock(g_state_mutex);g_instances[dispatch->instance]=dispatch;}
+        XrGraphicsBindingD3D12KHR binding{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};binding.device=f.device12.Get();binding.queue=f.queue.Get();
+        XrSessionCreateInfo info{XR_TYPE_SESSION_CREATE_INFO};info.next=&binding;info.systemId=1;
+        XrSession handle{};
+        xr_ok(layer_create_session_impl(dispatch->instance,&info,&handle),"session creation publishes initial runtime status");
+        const auto startup_status=xrfg::autonomous::snapshot().runtime;
+        check(startup_status.frame_multiplier==3U && startup_status.pacing_expired==0ULL,
+            "xrCreateSession must publish effective frame_multiplier without shifting into pacing_expired");
+        auto created=find_session(handle);
+        check(bool(created),"session lookup");
+        auto dlssg3=xrfg::autonomous::snapshot().desired;
+        xrfg::autonomous::select_generation(dlssg3,2,0);dlssg3.triple_frame_gen=true;dlssg3.frame_multiplier=2;
+        check(xrfg::autonomous::request(dlssg3),"Independent DLSS-G 3X request");
+        xrfg::autonomous::apply_runtime_settings();
+        check(xrfg::embedded::snapshot().desired.rife_multiplier==3,
+            "Independent DLSS-G 3X must pass 3 via rife_multiplier");
+        created->frame_generation_mode=xrfg::D3D12FrameGenerationMode::native_dlss;
+        created->nvidia_options.rife_model=-1;
+        created->nvidia_options.rife_multiplier=xrfg::embedded::snapshot().desired.rife_multiplier;
+        created->djules_triple_requested=true;
+        created->native_dlss_generated_frames=3;
+        check(rife_frames(*created)==3U && djules_triple_active(*created) && native_frame_multiplier(*created)==3U,
+            "Independent DLSS-G 3X must resolve to 3X instead of falling back to 2X");
+        for(const std::pair<std::uint32_t,unsigned> cap:{std::pair{0U,2U},std::pair{1U,2U},std::pair{2U,3U},std::pair{3U,3U}}) {
+            created->nvidia_options.rife_multiplier=3;
+            created->native_dlss_generated_frames=cap.first;
+            check(rife_frames(*created)==cap.second && native_frame_multiplier(*created)==cap.second &&
+                djules_triple_active(*created)==(cap.second>2U),
+                "Independent DLSS-G 3X must clamp to native_dlss_generated_frames + 1");
+        }
+        for(const std::pair<std::uint32_t,unsigned> cap:{std::pair{0U,2U},std::pair{1U,2U},std::pair{2U,3U},std::pair{3U,4U}}) {
+            created->nvidia_options.rife_multiplier=4;
+            created->native_dlss_generated_frames=cap.first;
+            check(rife_frames(*created)==cap.second && native_frame_multiplier(*created)==cap.second &&
+                djules_triple_active(*created)==(cap.second>2U),
+                "Independent DLSS-G 4X must clamp to native_dlss_generated_frames + 1");
+        }
+        created->frame_generation_mode=xrfg::D3D12FrameGenerationMode::ofxr;
+        created->nvidia_options.ofr=true;
+        created->nvidia_options.rife_multiplier=2;
+        created->independent_aer_double_requested=true;
+        created->independent_aer_double_unavailable=false;
+        check(native_frame_multiplier(*created)==2U && published_frame_multiplier(*created)==4U,
+            "Independent AER 4X must publish 4 while keeping stage-1 native_frame_multiplier at 2");
+        created->independent_aer_double_unavailable=true;
+        check(published_frame_multiplier(*created)==2U,
+            "Unavailable Independent AER 4X must fall back to 2 in published status");
+        created->independent_aer_double_unavailable=false;
+        created->independent_aer_double_requested=false;
+        check(published_frame_multiplier(*created)==2U,
+            "Independent AER 2X must publish 2");
+        xr_ok(layer_destroy_session_impl(handle),"session cleanup");
+        {std::scoped_lock lock(g_state_mutex);g_instances.clear();}
+        std::puts("Status multiplier contract PASS");
+        return 0;
     }
     if(route=="rife-unsupported-ack") {
         xrfg_fixture::ControlProfile profile;
@@ -1421,7 +1528,7 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
         desired.frame_multiplier=int(ofxr_factor);desired.enabled=true;desired.pacing_mode=ofxr_pacing;
         check(xrfg::autonomous::request(desired),"OFXR multiplier production UI request");
         xrfg::autonomous::apply_runtime_settings();
-        check(xrfg::embedded::snapshot().desired.rife_multiplier==(route=="dlssg" && ofxr_factor<4?2:int(ofxr_factor)) &&
+        check(xrfg::embedded::snapshot().desired.rife_multiplier==(route=="dlssg" && !desired.independent_pacing && ofxr_factor<4?2:int(ofxr_factor)) &&
             xrfg::embedded::snapshot().desired.rife_model<0,"OFXR multiplier reaches the layer without RIFE");
     }
     if(large_buffer) {
@@ -2326,10 +2433,10 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
             xrfg::autonomous::apply_runtime_settings();ok(apply_embedded_control(state),"Independent worker stop/start keeps XR session");
         }
         if(independent_offon && state->nvidia_options.ofr && (n==8 || n==10)) {
-            check(separate_native_publications(*state),"AER always retains separate native publications");
+            check(!separate_native_publications(*state),"AER shares native publication sink on lane 0");
             const auto app=find_swapchain(chain);
-            check(app && app->frame_generation && app->frame_generation->separate_native_publications,
-                "active AER generation owns separate native publication resources after off/on");
+            check(app && app->frame_generation && !app->frame_generation->separate_native_publications,
+                "active AER generation uses shared native publication lane after off/on");
         }
         if(hfw_offon && (n==6 || n==7)) {
             auto desired=xrfg::autonomous::snapshot().desired;desired.enabled=n==7;
@@ -3208,6 +3315,7 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
                 check(!state->independent_aer_double,"direct AER 4X must not allocate the second-stage optical-flow helper");
                 check(direct_aer4->paired_frames>2 && direct_aer4->generated_midpoints>2 &&
                     xrfg::embedded::independent_aer_double_state==2,"direct 4X AER never generated actual coherent quarter-step stereo pairs");
+                check(xrfg::autonomous::snapshot().runtime.frame_multiplier==4U,"direct 4X AER must report frame_multiplier=4 in runtime status");
                 std::printf("AER4 direct paired=%llu midpoints=%llu final outputs=%u expired=%llu expected=%u\n",
                     direct_aer4->paired_frames,direct_aer4->generated_midpoints,f.real_ends.load(),expired,expected);
             } else {
@@ -3215,6 +3323,7 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
                 std::fprintf(stderr,"AER4 state helper=%u hr=%08x ordinal=%llu selected=%u mapped=%u\n",unsigned(bool(stage)),stage?unsigned(stage->failure):0,stage?stage->ordinal:0,unsigned(xrfg::autonomous::generation_multiplier(xrfg::autonomous::snapshot().desired)),unsigned(xrfg::embedded::snapshot().desired.independent_aer_double));
                 check(stage && SUCCEEDED(stage->failure) && stage->ordinal>2 &&
                     xrfg::embedded::independent_aer_double_state==2,"4X AER never generated actual coherent stereo midpoints");
+                check(xrfg::autonomous::snapshot().runtime.frame_multiplier==4U,"4X AER must report frame_multiplier=4 in runtime status");
                 std::printf("AER4 accepted coherent endpoints=%llu final outputs=%u expired=%llu expected=%u\n",stage->ordinal,f.real_ends.load(),expired,expected);
             }
         }

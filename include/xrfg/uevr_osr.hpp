@@ -14,6 +14,8 @@ namespace xrfg {
 namespace autonomous {
 // UEVR AFR is currently supplying real eyes and native guides to OSR.
 inline std::atomic_bool uevr_osr_attached{};
+// Stock praydog/REFramework AFR is currently supplying real eyes and native guides to OSR.
+inline std::atomic_bool reframework_osr_attached{};
 }
 // Identifies one completed capture, not merely the reusable per-eye texture.
 struct UevrOsrSource {
@@ -47,6 +49,7 @@ struct UevrOsrFrame {
     int mode{3};           // AFW mode: 1 other eye only, 2/3 with the eye's own previous frame
     bool debug{};
     bool lower_quality{};  // OSR quality: lower (OsrFullWarp::Inputs::lower_quality)
+    bool publish_guides{true}; // false when FG is off/AFW-only: skip allocating 24-texture guide ring
     float display_period_ms{11.111F}; // carried by the guides as the frame time
     float units_per_metre{100.0F};
 };
@@ -112,6 +115,9 @@ public:
         D3D12_RESOURCE_STATES same_state = D3D12_RESOURCE_STATE_RENDER_TARGET) noexcept;
 
     void reset_history() noexcept;
+    // Waits for submitted OSR GPU work and releases all D3D12 textures/buffers
+    // so disabling OSR (or switching directly to AER) immediately frees VRAM.
+    void release_resources() noexcept;
 
     // For F8 captures, after render(): the captured source eye and the
     // reconstruction, both in COMMON.
@@ -124,5 +130,6 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::uint64_t next_source_serial_{};
 };
 }  // namespace xrfg

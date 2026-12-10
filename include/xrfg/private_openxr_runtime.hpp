@@ -151,10 +151,13 @@ public:
         // newer game commands at End. Admission/work budget is selected separately.
         bool d11_release_readiness{};
         bool clean_bypass{}; // all image effects off: preserve native delivery without optional retiming
-        // Pimax OpenXR allocates persistent internal copies per real XrSwapchain.
         // Share each eligible application color swapchain's native sink across
         // both real and generated publication lanes so OFXR adds zero native sinks.
         bool share_source_native_sink{};
+        // Pimax OpenXR recycles the just-released image index if Acquire runs
+        // before EndFrame consumes it. Hold endpoint.pending_target until
+        // retire() (after real.end() returns) and skip early head release.
+        bool hold_shared_sink_until_end{};
     };
     explicit PrivateOpenXrRuntime(Options);
     ~PrivateOpenXrRuntime();
@@ -165,7 +168,7 @@ public:
     // 5 command list, 6 close, 7 D3D12 done, 8 D3D11.
     [[nodiscard]] int initialize_step() const noexcept;
     XrResult start(); // after successful real xrBeginSession
-    void stop(); // wakes producers; consumer closes/joins native Wait; drains GPU reads
+    void stop(bool destroying=false); // wakes producers; consumer closes/joins native Wait; drains GPU reads
     XrResult drain();
     // Drain accepted packets and change only final delivery policy. Session,
     // native binding, private images and worker ownership remain unchanged.
@@ -186,8 +189,9 @@ public:
     [[nodiscard]] std::size_t buffer_capacity() const noexcept;
     struct IndependentLoad {std::size_t pending{};std::int64_t reserve{},period{};std::uint64_t expired{};std::int64_t cycle_ns{};
         std::size_t prepared{};std::int64_t ready_residence{};std::uint64_t delivered{},idle{};
-        IndependentPairHead pair_head{};};
+        IndependentPairHead pair_head{};std::uint64_t starved{};};
     [[nodiscard]] IndependentLoad independent_load() const;
+    [[nodiscard]] std::int64_t consume_wait_boundary_slew_ns() noexcept;
     // One-off generator construction is not recurring source lateness. Expire
     // affected outputs normally, but exclude their source batch from training.
     void finish_generation_initialization() noexcept;
@@ -224,7 +228,8 @@ public:
     void set_next_end_content_time(XrTime time) noexcept;
     void set_next_independent_deadline(std::int64_t,bool phase_head=false,
         IndependentRecoveryTiming recovery={},
-        IndependentD3D11Copy d11_copy=IndependentD3D11Copy::synchronous) noexcept;
+        IndependentD3D11Copy d11_copy=IndependentD3D11Copy::synchronous,
+        std::uint64_t source_sequence=0) noexcept;
     // The last native delivery slot (0 before the first). Independent delivery
     // exposes its actual native prediction here, separately from the OSR
     // content timestamp carried by End, so OSR's grid stays tied to the runtime.

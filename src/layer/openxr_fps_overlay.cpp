@@ -1,5 +1,6 @@
 #include <type_traits>
 #include "xrfg/openxr_fps_overlay.hpp"
+#include "xrfg/foveated_math.hpp"
 #include "xrfg/bridge_flight_logger.hpp"
 #include "xrfg/benchmark_log.hpp"
 #include "xrfg/two_frame_capture.hpp"
@@ -1116,6 +1117,7 @@ struct OpenXrFpsOverlay::Impl {
         }
         if (disabled || !info->layerCount || !info->layers) { close_menu();release_unused_surfaces();return; }
         if (menu_enabled && menu_focused) {
+            if (menu_input) menu_input->set_confine_cursor(autonomous::snapshot().desired.confine_cursor);
             auto input = menu_input_source ? menu_input_source(menu_input_user) : menu_input->poll(menu_width, menu_height);
             menu_input_diag_flags = input.diagnostic_flags;
             menu_input_diag_detail = input.diagnostic_detail;
@@ -1201,6 +1203,39 @@ struct OpenXrFpsOverlay::Impl {
         auto snapshot = counter.snapshot(now);
         snapshot.afw_active = afw_active;
         snapshot.eye_identity_source = recent_eye_identity();
+        {
+            const auto ui_state = autonomous::snapshot();
+            const auto& rt = ui_state.runtime;
+            const auto& ds = ui_state.desired;
+            if (ds.enabled && !rt.provider_error && rt.frame_multiplier >= 1 && rt.frame_multiplier <= 4) {
+                const bool hybrid_guide_fallback = rt.generation_mode == 3 && rt.motion_source == 1 &&
+                    autonomous::is_guide_fallback_state(rt.generation_state);
+                const bool auto_1x = !ds.ofr_enabled && rt.auto_multiplier_active &&
+                    rt.frame_multiplier == 1 &&
+                    (rt.generation_state == autonomous::GenerationState::ready || hybrid_guide_fallback);
+                if (snapshot.active || auto_1x) {
+                    snapshot.frame_multiplier = static_cast<unsigned>(rt.frame_multiplier);
+                    snapshot.auto_multiplier_active = rt.auto_multiplier_active;
+                    if (auto_1x) snapshot.active = true;
+                }
+            }
+            if (ds.foveated_enabled && rt.foveated_active) {
+                const float fallback_frame_ms = (snapshot.real_fps > 1.0f) ? (1000.0f / snapshot.real_fps) : 0.0f;
+                const auto gain = foveated::compute_foveated_gain(
+                    rt.foveated_gpu_timing_valid, rt.foveated_baseline_ms, rt.foveated_dlss_ms,
+                    rt.foveated_passes_per_frame, rt.foveated_eval_interval_ms, fallback_frame_ms,
+                    ds.foveated_center_width, ds.foveated_center_height, ds.foveated_history_guard,
+                    ds.foveated_center_preset, ds.foveated_periphery_preset, ds.foveated_periphery_scale);
+                snapshot.foveated_active = true;
+                if (gain.fps_gain_valid) {
+                    snapshot.foveated_gain_is_fps = true;
+                    snapshot.foveated_gain_pct = static_cast<int>(std::lround(gain.est_fps_gain_pct));
+                } else {
+                    snapshot.foveated_gain_is_fps = false;
+                    snapshot.foveated_gain_pct = static_cast<int>(std::lround(gain.dlss_reduction_pct));
+                }
+            }
+        }
         if (delivery && !luke_scene_measurement) {
             if (const auto measured = delivery->delivered_fps(now)) {
                 // A compositor also counts copied B slots. Its delivery rate
@@ -1339,6 +1374,7 @@ void OpenXrFpsOverlay::suspend() noexcept {
     impl_->native_content_counter=impl_->unique_content_only;
     impl_->pending_native_counts.clear();
     impl_->close_menu();
+    if (impl_->menu_input) impl_->menu_input->set_session_focused(false);
 }
 
 void OpenXrFpsOverlay::close_menu() noexcept {
@@ -1349,6 +1385,7 @@ void OpenXrFpsOverlay::close_menu() noexcept {
 void OpenXrFpsOverlay::set_session_focused(bool focused) noexcept {
     std::scoped_lock lock(impl_->mutex);
     impl_->menu_focused = focused;
+    if (impl_->menu_input) impl_->menu_input->set_session_focused(focused);
     if (!focused) {impl_->close_menu();impl_->gesture.reset();autonomous::set_interface_visible(autonomous::InterfaceSurface::meter,false);}
 }
 

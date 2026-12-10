@@ -156,6 +156,7 @@ jobs:
           cmake --build $buildX64 --config Release --parallel --target `
             OFXRBridgeTray `
             XR_APILAYER_XRFrameBridge_diagnostic `
+            XR_APILAYER_OFXR_foveated `
             OFXR_vulkan_queue_layer `
             xrfg_dlssg_forwarder `
             xrfg_neural_forwarder
@@ -190,6 +191,7 @@ jobs:
           $toStage = [ordered]@{
             'OFXRBridgeTray.exe'                            = Join-Path $buildX64 'OFXRBridgeTray.exe'
             'ofxr/XR_APILAYER_XRFrameBridge_diagnostic.dll' = Join-Path $buildX64 'ofxr/XR_APILAYER_XRFrameBridge_diagnostic.dll'
+            'ofxr/XR_APILAYER_OFXR_foveated.dll'            = Join-Path $buildX64 'ofxr/XR_APILAYER_OFXR_foveated.dll'
             'ofxr/OFXR_vulkan_queue_layer.dll'              = Join-Path $buildX64 'ofxr/OFXR_vulkan_queue_layer.dll'
             'ofxr/nvngx.dll_dlssg.dll'                      = Join-Path $buildX64 'ofxr/nvngx.dll_dlssg.dll'
             'ofxr/nvngx.dll_dlssnr.dll'                     = Join-Path $buildX64 'ofxr/nvngx.dll_dlssnr.dll'

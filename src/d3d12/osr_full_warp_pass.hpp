@@ -2,10 +2,13 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+
+#include "xrfg/foveated_bridge.hpp"
 
 #include "osr_full_clear_shader.hpp"
 #include "osr_full_splat_shader.hpp"
@@ -75,11 +78,12 @@ class OsrFullWarp {
     // CPU-written bindings stay private to their fenced command recording.
     const UINT recording_slots_;
     UINT recording_slot_{};
-    static constexpr UINT kHistoryVectors = 21;
+    static constexpr UINT kHistoryVectors = 23;
     Microsoft::WRL::ComPtr<ID3D12Resource> current_history_data_;
     void* current_history_mapped_{};
     bool scene_initialized_{};
     bool lower_active_{};
+    bool history_allocated_{};
     std::array<Tracked, 2> history_color_{}, history_depth_{}, history_motion_{}, history_interval_{};
     std::array<OsrFullHistory, 2> history_{};
     std::array<OsrFullHistory,2> pending_{};
@@ -186,7 +190,7 @@ class OsrFullWarp {
             tracked.state = after;
         }
         void uav(ID3D12Resource* resource) {
-            if (count == list.size()) return;
+            if (!resource || count == list.size()) return;
             auto& b = list[count++];
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b.UAV.pResource = resource;
         }
@@ -313,6 +317,8 @@ public:
     ID3D12Resource* output() const noexcept { return output_.resource.Get(); }
     ID3D12Resource* stereo_depth() const noexcept { return stereo_.resource.Get(); }
     D3D12_RESOURCE_STATES stereo_depth_state() const noexcept { return stereo_.state; }
+    ID3D12Resource* history_splat_depth() const noexcept { return history_splat_.resource.Get(); }
+    D3D12_RESOURCE_STATES history_splat_depth_state() const noexcept { return history_splat_.state; }
     ID3D12Resource* resolved() const noexcept { return resolved_.resource.Get(); }
     ID3D12Resource* history_color(unsigned eye) const noexcept { return history_color_[eye&1].resource.Get(); }
     ID3D12Resource* history_depth(unsigned eye) const noexcept { return history_depth_[eye&1].resource.Get(); }
@@ -326,11 +332,13 @@ public:
     // provider's reduced-quality expansion). A geometry or format change drops
     // the history: its frames no longer match the new images.
     HRESULT prepare(ID3D12Device* device, UINT depth_width, UINT depth_height,
-        UINT color_width, UINT color_height, DXGI_FORMAT color_format) {
+        UINT color_width, UINT color_height, DXGI_FORMAT color_format,
+        bool allocate_history = true) {
         HRESULT result = create_pipelines(device);
         if (FAILED(result)) return result;
         if (output_.resource && depth_width == depth_width_ && depth_height == depth_height_ &&
-            color_width == color_width_ && color_height == color_height_ && color_format == format_)
+            color_width == color_width_ && color_height == color_height_ && color_format == format_ &&
+            history_allocated_ == allocate_history)
             return S_OK;
         lower_map_.resource.Reset(); lower_map_.state=D3D12_RESOURCE_STATE_COMMON;
         history_ = {};
@@ -340,20 +348,33 @@ public:
         // the views are R32_UINT.
         result = create_texture(device, depth_width, depth_height, DXGI_FORMAT_R32_TYPELESS, true, stereo_);
         if (SUCCEEDED(result)) result = create_texture(device, 9, 1, DXGI_FORMAT_R32_TYPELESS, true, scene_state_);
-        if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, DXGI_FORMAT_R32_TYPELESS, true, history_splat_);
-        if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, DXGI_FORMAT_R32_TYPELESS, true, history_offset_);
+        if (allocate_history) {
+            if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, DXGI_FORMAT_R32_TYPELESS, true, history_splat_);
+            if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, DXGI_FORMAT_R32_TYPELESS, true, history_offset_);
+        } else {
+            history_splat_ = {};
+            history_offset_ = {};
+        }
         if (SUCCEEDED(result)) result = create_texture(device, color_width, color_height, color_format, true, warped_);
         if (SUCCEEDED(result)) result = create_texture(device, color_width, color_height, DXGI_FORMAT_R32_TYPELESS, true, resolved_);
         if (SUCCEEDED(result)) result = create_texture(device, color_width, color_height, color_format, true, output_);
-        for (unsigned eye = 0; eye < 2 && SUCCEEDED(result); ++eye) {
-            result = create_texture(device, color_width, color_height, color_format, false, history_color_[eye]);
-            if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, DXGI_FORMAT_R32_FLOAT, false, history_depth_[eye]);
-            if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, kMotionFormat, false, history_motion_[eye]);
-            if (SUCCEEDED(result)) result = create_texture(device, 1, 1, DXGI_FORMAT_R32_UINT, false, history_interval_[eye]);
+        if (allocate_history) {
+            for (unsigned eye = 0; eye < 2 && SUCCEEDED(result); ++eye) {
+                result = create_texture(device, color_width, color_height, color_format, false, history_color_[eye]);
+                if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, DXGI_FORMAT_R32_FLOAT, false, history_depth_[eye]);
+                if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, kMotionFormat, false, history_motion_[eye]);
+                if (SUCCEEDED(result)) result = create_texture(device, 1, 1, DXGI_FORMAT_R32_UINT, false, history_interval_[eye]);
+            }
+        } else {
+            history_color_ = {};
+            history_depth_ = {};
+            history_motion_ = {};
+            history_interval_ = {};
         }
         if (FAILED(result)) { output_.resource.Reset(); return result; }
         depth_width_ = depth_width; depth_height_ = depth_height;
         color_width_ = color_width; color_height_ = color_height; format_ = color_format;
+        history_allocated_ = allocate_history;
         return S_OK;
     }
 
@@ -405,11 +426,40 @@ public:
         const bool classified_history=in.use_history && in.use_history_motion && in.use_classified_history_motion;
         if(detect_interval)constants.flags|=32768u;
         if(classified_history)constants.flags|=65536u;
-        if (current_motion || classified_history) {
+        bool foveated_active = false;
+        float fovea_bounds[4]{};
+        bool fovea_elliptical = true;
+        if (xrfg::foveated::is_synthesis_enabled()) {
+            float disp[4]{}, feather[2]{};
+            if (xrfg::foveated::query_eye_region_if_loaded(
+                    static_cast<int>(destination_eye), disp, feather, &fovea_elliptical)) {
+                const float pad_u = (std::max)(feather[0] * 0.5F, 0.04F);
+                const float pad_v = (std::max)(feather[1] * 0.5F, 0.04F);
+                fovea_bounds[0] = std::clamp(disp[0] - pad_u, 0.0F, 1.0F);
+                fovea_bounds[1] = std::clamp(disp[1] - pad_v, 0.0F, 1.0F);
+                fovea_bounds[2] = std::clamp(disp[2] + pad_u, 0.0F, 1.0F);
+                fovea_bounds[3] = std::clamp(disp[3] + pad_v, 0.0F, 1.0F);
+                foveated_active = true;
+                constants.flags |= kOsrFullFlagFoveated;
+            }
+        }
+        if (current_motion || classified_history || foveated_active) {
             auto* timing_data = static_cast<float*>(current_history_mapped_) + recording_slot_ * kHistoryVectors * 4;
-            std::memcpy(timing_data, in.current_history_data, sizeof(in.current_history_data));
-            timing_data[80]=std::isfinite(in.current_motion_fraction)&&in.current_motion_fraction>=.15F&&in.current_motion_fraction<=.85F?in.current_motion_fraction:.5F;
-            timing_data[81]=std::isfinite(in.history_advance_fraction)&&in.history_advance_fraction>=.1F&&in.history_advance_fraction<=1.F?in.history_advance_fraction:.5F;
+            if (current_motion || classified_history) {
+                std::memcpy(timing_data, in.current_history_data, sizeof(in.current_history_data));
+                timing_data[80]=std::isfinite(in.current_motion_fraction)&&in.current_motion_fraction>=.15F&&in.current_motion_fraction<=.85F?in.current_motion_fraction:.5F;
+                timing_data[81]=std::isfinite(in.history_advance_fraction)&&in.history_advance_fraction>=.1F&&in.history_advance_fraction<=1.F?in.history_advance_fraction:.5F;
+            }
+            if (foveated_active) {
+                timing_data[84] = fovea_bounds[0];
+                timing_data[85] = fovea_bounds[1];
+                timing_data[86] = fovea_bounds[2];
+                timing_data[87] = fovea_bounds[3];
+                timing_data[88] = 1.0F;
+                timing_data[89] = fovea_elliptical ? 1.0F : 0.0F;
+                timing_data[90] = 0.0F;
+                timing_data[91] = 0.0F;
+            }
         }
         const bool motion_readable = (in.source_motion_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) != 0;
         const bool depth_readable = (in.source_depth_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) != 0;
@@ -514,7 +564,7 @@ public:
         const std::array<ID3D12Resource*,kSrvCount> resolve_srvs{in.source_depth,in.source_color,stereo_.resource.Get(),history_splat_.resource.Get(),
              in.use_history?history_depth.resource.Get():nullptr,in.use_history?history_color.resource.Get():nullptr,
              nullptr,nullptr,current_motion?in.source_motion:nullptr,history_offset_.resource.Get(),lower?lower_map_.resource.Get():nullptr,
-             current_motion?current_history_data_.Get():nullptr,current_motion?history_depth_[source_eye].resource.Get():nullptr,
+             (current_motion||foveated_active)?current_history_data_.Get():nullptr,current_motion?history_depth_[source_eye].resource.Get():nullptr,
              current_motion?in.adjacent_motion:nullptr};
         if(lower){
             barriers.track(lower_map_,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);barriers.flush(list);
@@ -540,7 +590,8 @@ public:
         if (!color_readable) barriers.transition(in.source_color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, in.source_color_state);
         barriers.flush(list);
         dispatch(list, inpaint_.Get(), bind(device, block_inpaint,
-            {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, resolved_.resource.Get(), warped_.resource.Get()},
+            {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, resolved_.resource.Get(), warped_.resource.Get(),
+             nullptr, nullptr, nullptr, foveated_active ? current_history_data_.Get() : nullptr},
             {nullptr, nullptr, nullptr, nullptr, output_.resource.Get()}),
             constants, color_width_, color_height_);
         if(detect_interval)barriers.track(history_color_[source_eye],D3D12_RESOURCE_STATE_COMMON);

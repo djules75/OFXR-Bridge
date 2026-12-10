@@ -1838,8 +1838,13 @@ void require_private_resource_shape(
     ID3D12Resource* history_resource) {
     require(source != nullptr && history_resource != nullptr, "cannot compare null resources");
     require(source != history_resource, "history aliases an application swapchain image");
+    auto expected_description = source->GetDesc();
+    expected_description.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+        expected_description.Flags & ~(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
     require(
-        same_description(source->GetDesc(), history_resource->GetDesc()),
+        same_description(expected_description, history_resource->GetDesc()),
         "private history texture description does not match the source");
 
     D3D12_HEAP_PROPERTIES properties{};
@@ -4381,6 +4386,32 @@ void test_view_placed_dlss_guides(D3D12WarpFixture& fixture) {
     const auto inset_only = publish(906, right_inset, false);
     const auto none = xrfg::resolve_view_placed_dlss_guides(fixture.queue(), eyes, {inset_only, inset_only});
     require(!none[0] && !none[1], "an inset that covers no eye was placed");
+    // Hybrid fovea-only fallback: with a valid previous frame for gaze-shift
+    // compensation, allow_inset_only=true places both eyes' insets while FSR
+    // still refuses them and allow_inset_only=false still returns none.
+    publish(905, left_inset_f2, false);
+    const auto inset_only_f2 = publish(906, right_inset_f2, false);
+    const auto none_f2 = xrfg::resolve_view_placed_dlss_guides(fixture.queue(), eyes, {inset_only_f2, inset_only_f2});
+    require(!none_f2[0] && !none_f2[1], "fovea-only insets were placed when allow_inset_only=false");
+    const auto inset_only_placed = xrfg::resolve_view_placed_dlss_guides(
+        fixture.queue(), eyes, {inset_only_f2, inset_only_f2}, true);
+    require(inset_only_placed[0] && inset_only_placed[1] &&
+            inset_only_placed[0]->eyes[0] && inset_only_placed[1]->eyes[0],
+        "fovea-only Hybrid insets were not resolved");
+    const auto& io_left = *inset_only_placed[0]->eyes[0];
+    const auto& io_right = *inset_only_placed[1]->eyes[0];
+    require(io_left.foveated_inset_only && io_right.foveated_inset_only &&
+            io_left.placed && io_right.placed &&
+            io_left.foveated_inset && io_left.foveated_inset->stream == 905 && io_left.foveated_inset->serial == 2 &&
+            io_right.foveated_inset && io_right.foveated_inset->stream == 906 && io_right.foveated_inset->serial == 2,
+        "fovea-only inset frames did not bind per-eye streams and foveated_inset_only flag");
+    require(std::fabs(io_left.foveated_inset_output_rect[0] - expected_l_x2) < 1e-2F &&
+            std::fabs(io_left.foveated_inset_output_rect[2] - expected_l_w) < 1e-2F &&
+            std::fabs(io_left.foveated_inset_previous_origin[0] - expected_l_x1) < 1e-2F &&
+            std::fabs(io_left.foveated_inset_previous_extent[0] - expected_l_w) < 1e-2F,
+        "fovea-only inset current/previous projected rects did not match gaze shift");
+    require(!xrfg::fsr_guide_regions(io_left) && !xrfg::fsr_guide_regions(io_right),
+        "FSR must refuse fovea-only inset guides");
     xrfg::retire_dlss_motion_vector_stream(905);
     xrfg::retire_dlss_motion_vector_stream(906);
     // A symmetric field both peripheries cover alike: the camera further
@@ -4725,6 +4756,14 @@ void test_release_bound_dlss_guides(D3D12WarpFixture& fixture) {
             strict_left->eyes[0]->motion_vectors.Get() == left->eyes[0]->motion_vectors.Get() &&
             strict_left->eyes[0]->previous_serial == left->eyes[0]->previous_serial,
         "R22 changed strict FSR guide identity, previous serial or motion snapshot");
+    xrfg::DlssReleasedEyeIdentity hybrid_identity{true, 733, left->eyes[0]->epoch};
+    hybrid_identity.learn_from_order = true;
+    const auto hybrid_left = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(),
+        0, left_release, right_release, hybrid_identity);
+    require(hybrid_left && hybrid_left->eyes[0] &&
+            hybrid_left->eyes[0]->bridge && hybrid_left->eyes[0]->bridge->serial == 5 &&
+            hybrid_left->eyes[0]->previous_serial == 4,
+        "Hybrid strict-identity shared stream did not retain opposite-eye bridge for guide composition");
     // The default resolver remains the V455 odd/even behavior, including its
     // refusal of this half-updated pair; this is what the FSR route still uses.
     require(!xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(), 0),
@@ -4805,6 +4844,204 @@ void test_release_bound_dlss_guides(D3D12WarpFixture& fixture) {
     require(alternating && alternating->eyes[0]->serial + 1 == both_previous,
         "without both_eyes one shared stream no longer gave the left eye the earlier evaluation");
     xrfg::retire_dlss_motion_vector_stream(799);
+
+    // Per-eye double-wide swapchains (each projecting one horizontal half,
+    // both_eyes=true) with two half-width DLSS streams (e.g. OpenComposite
+    // Fallout 4 VR + PureDark DLSS): each swapchain takes only its own eye
+    // placed on its half (eye_count == 1), while a single double-wide
+    // swapchain without both_eyes still receives both eyes (eye_count == 2).
+    const auto half_color = texture(32);
+    const auto publish_half = [&](std::uint64_t stream, UINT motion_x) {
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list) {
+            recorded = list;
+            xrfg::DlssMotionVectorPublication p{};
+            p.stream = stream; p.output = half_color.Get(); p.motion_vectors = motion.Get();
+            p.output_width = 32; p.output_height = 32;
+            p.motion_x = motion_x; p.motion_width = 32; p.motion_height = 32;
+            p.producer_queue = fixture.queue(); p.producer_command_list = list;
+            p.resource_state = D3D12_RESOURCE_STATE_COMMON;
+            require(xrfg::publish_dlss_motion_vectors(p) != nullptr, "packed half-view publication failed");
+        }, false);
+        ID3D12CommandList* lists[] = {recorded.Get()};
+        xrfg::report_dlss_motion_vector_submission(fixture.queue(), 1, lists);
+        return xrfg::dlss_motion_vector_publications();
+    };
+    publish_half(801, 0);
+    const auto half_release = publish_half(802, 32);
+    const auto half_left = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(),
+        0, half_release, half_release, both_eyes);
+    const auto half_right = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(),
+        1, half_release, half_release, both_eyes_right);
+    require(half_left && half_right && half_left->eye_count == 1 && half_right->eye_count == 1 &&
+            half_left->eyes[0] && half_right->eyes[0] &&
+            half_left->eyes[0]->stream == 801 && half_right->eyes[0]->stream == 802 &&
+            half_left->eyes[0]->output_x == 0 && half_left->eyes[0]->output_width == 32 &&
+            half_right->eyes[0]->output_x == 32 && half_right->eyes[0]->output_width == 32 &&
+            half_left->eyes[0]->motion_x == 0 && half_right->eyes[0]->motion_x == 32,
+        "per-eye double-wide swapchain did not select its own half-width DLSS eye");
+    const auto packed_both = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(), -1);
+    require(packed_both && packed_both->eye_count == 2 &&
+            packed_both->eyes[0] && packed_both->eyes[1] &&
+            packed_both->eyes[0]->stream == 801 && packed_both->eyes[0]->output_x == 0 &&
+            packed_both->eyes[1]->stream == 802 && packed_both->eyes[1]->output_x == 32,
+        "single double-wide swapchain lost 2-eye packed stereo resolution");
+    xrfg::retire_dlss_motion_vector_stream(801);
+    xrfg::retire_dlss_motion_vector_stream(802);
+
+    // PureDark FixedFoveatedUpscaling (Fallout 4 VR): two foveated DLSS streams
+    // (sX=0.8, sY=0.7, oX=0.02, oY=0.04) reading cropped boxes out of a full
+    // double-wide (2*W_eye x H_eye) DRS motion/depth buffer. Recover the exact
+    // full-eye (R_eye x R_h) motion and depth rects for both per-eye half-view
+    // swapchains and a single double-wide swapchain.
+    const auto make_tex = [&](UINT width, UINT height, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
+        auto desc = stereo_texture_description(width, height);
+        desc.Format = format;
+        desc.DepthOrArraySize = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        const auto properties = heap_properties(D3D12_HEAP_TYPE_DEFAULT);
+        ComPtr<ID3D12Resource> resource;
+        require_hresult(fixture.device()->CreateCommittedResource(&properties,
+            D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(&resource)), "foveated packed texture");
+        return resource;
+    };
+    // W_eye=400, H_eye=300 (double-wide 800x300), R_eye=268, R_h=200
+    // sX=0.8 -> out_w=320, mv_w=214; sY=0.7 -> out_h=210, mv_h=140
+    // oX=0.02 -> baseX_L = int((268-214)*0.5 + 268*0.02) = 32
+    //            baseX_R = int(268 + (268-214)*0.5 - 268*0.02) = 289
+    // oY=0.04 -> baseY   = int((200-140)/2 + 200*0.04) = 38
+    const auto fov_xr = make_tex(800, 300);
+    const auto fov_mv = make_tex(800, 300, DXGI_FORMAT_R16G16_FLOAT);
+    const auto fov_depth = make_tex(800, 300, DXGI_FORMAT_R32_FLOAT);
+    const auto fov_out = make_tex(320, 210);
+    const auto publish_fov = [&](std::uint64_t stream, UINT mx, UINT my, UINT mw, UINT mh,
+                                 UINT ow, UINT oh, ID3D12Resource* out_res,
+                                 ID3D12Resource* mv_res, float sx, float sy) {
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list) {
+            recorded = list;
+            xrfg::DlssMotionVectorPublication p{};
+            p.stream = stream; p.output = out_res; p.motion_vectors = mv_res; p.depth = fov_depth.Get();
+            p.output_width = ow; p.output_height = oh;
+            p.motion_x = mx; p.motion_y = my; p.motion_width = mw; p.motion_height = mh;
+            p.depth_x = mx; p.depth_y = my; p.depth_width = mw; p.depth_height = mh;
+            p.scale_x = sx; p.scale_y = sy; p.frame_time_delta_ms = 16.6667F;
+            p.producer_queue = fixture.queue(); p.producer_command_list = list;
+            p.resource_state = D3D12_RESOURCE_STATE_COMMON;
+            require(xrfg::publish_dlss_motion_vectors(p) != nullptr, "foveated packed publication failed");
+        }, false);
+        ID3D12CommandList* lists[] = {recorded.Get()};
+        xrfg::report_dlss_motion_vector_submission(fixture.queue(), 1, lists);
+        return xrfg::dlss_motion_vector_publications();
+    };
+    publish_fov(811, 32, 38, 214, 140, 320, 210, fov_out.Get(), fov_mv.Get(), 268.0F, 200.0F);
+    const auto fov_rel = publish_fov(812, 289, 38, 214, 140, 320, 210, fov_out.Get(), fov_mv.Get(), 268.0F, 200.0F);
+    const auto fov_left = xrfg::resolve_dlss_motion_vectors(fov_xr.Get(), fixture.queue(),
+        0, fov_rel, fov_rel, both_eyes);
+    const auto fov_right = xrfg::resolve_dlss_motion_vectors(fov_xr.Get(), fixture.queue(),
+        1, fov_rel, fov_rel, both_eyes_right);
+    require(fov_left && fov_right && fov_left->eye_count == 1 && fov_right->eye_count == 1 &&
+            fov_left->eyes[0] && fov_right->eyes[0] &&
+            fov_left->eyes[0]->stream == 811 && fov_right->eyes[0]->stream == 812 &&
+            fov_left->eyes[0]->output_x == 0 && fov_left->eyes[0]->output_width == 400 &&
+            fov_left->eyes[0]->output_height == 300 &&
+            fov_right->eyes[0]->output_x == 400 && fov_right->eyes[0]->output_width == 400 &&
+            fov_right->eyes[0]->output_height == 300 &&
+            fov_left->eyes[0]->motion_x == 0 && fov_left->eyes[0]->motion_y == 0 &&
+            fov_left->eyes[0]->motion_width == 268 && fov_left->eyes[0]->motion_height == 200 &&
+            fov_right->eyes[0]->motion_x == 268 && fov_right->eyes[0]->motion_y == 0 &&
+            fov_right->eyes[0]->motion_width == 268 && fov_right->eyes[0]->motion_height == 200 &&
+            fov_left->eyes[0]->depth_x == 0 && fov_left->eyes[0]->depth_y == 0 &&
+            fov_left->eyes[0]->depth_width == 268 && fov_left->eyes[0]->depth_height == 200 &&
+            fov_right->eyes[0]->depth_x == 268 && fov_right->eyes[0]->depth_y == 0 &&
+            fov_right->eyes[0]->depth_width == 268 && fov_right->eyes[0]->depth_height == 200,
+        "foveated packed DRS streams did not recover exact full-eye motion and depth rects");
+    const auto fov_both = xrfg::resolve_dlss_motion_vectors(fov_xr.Get(), fixture.queue(), -1);
+    require(fov_both && fov_both->eye_count == 2 &&
+            fov_both->eyes[0] && fov_both->eyes[1] &&
+            fov_both->eyes[0]->output_x == 0 && fov_both->eyes[0]->motion_x == 0 &&
+            fov_both->eyes[1]->output_x == 400 && fov_both->eyes[1]->motion_x == 268,
+        "foveated packed DRS streams failed on single double-wide swapchain");
+    xrfg::retire_dlss_motion_vector_stream(811);
+    xrfg::retire_dlss_motion_vector_stream(812);
+    // Negative check: non-double-wide motion texture (e.g. Cheeky periphery pass)
+    // must NOT be expanded by foveated packed DRS recovery.
+    const auto small_mv = make_tex(428, 140, DXGI_FORMAT_R16G16_FLOAT);
+    publish_fov(813, 0, 0, 214, 140, 320, 210, fov_out.Get(), small_mv.Get(), 214.0F, 140.0F);
+    const auto small_rel = publish_fov(814, 214, 0, 214, 140, 320, 210, fov_out.Get(), small_mv.Get(), 214.0F, 140.0F);
+    require(!xrfg::resolve_dlss_motion_vectors(fov_xr.Get(), fixture.queue(), 0, small_rel, small_rel, both_eyes),
+        "non-double-wide motion texture falsely matched foveated packed DRS recovery");
+    xrfg::retire_dlss_motion_vector_stream(813);
+    xrfg::retire_dlss_motion_vector_stream(814);
+
+    // Skyrim VR single-eye swapchain (400x300 per eye) + double-wide (800x300)
+    // motion and depth textures, with SkyrimUpscalerVR sX=1.0, sY=0.99, oX=0.02
+    // and pre-expanded full-eye depth (400x300 at 0 and 400). Motion expands to
+    // full DRS (268x200 at 0 and 268) while Skyrim's full-eye depth stays intact.
+    const auto skyrim_eye_xr = make_tex(400, 300);
+    const auto skyrim_out_99 = make_tex(400, 297);
+    const auto publish_skyrim = [&](std::uint64_t stream, UINT mx, UINT my, UINT mw, UINT mh,
+                                    UINT dx, UINT dy, UINT dw, UINT dh,
+                                    UINT ow, UINT oh, ID3D12Resource* out_res,
+                                    float sx, float sy) {
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list) {
+            recorded = list;
+            xrfg::DlssMotionVectorPublication p{};
+            p.stream = stream; p.output = out_res; p.motion_vectors = fov_mv.Get(); p.depth = fov_depth.Get();
+            p.output_width = ow; p.output_height = oh;
+            p.motion_x = mx; p.motion_y = my; p.motion_width = mw; p.motion_height = mh;
+            p.depth_x = dx; p.depth_y = dy; p.depth_width = dw; p.depth_height = dh;
+            p.scale_x = sx; p.scale_y = sy; p.frame_time_delta_ms = 16.6667F;
+            p.producer_queue = fixture.queue(); p.producer_command_list = list;
+            p.resource_state = D3D12_RESOURCE_STATE_COMMON;
+            require(xrfg::publish_dlss_motion_vectors(p) != nullptr, "skyrim foveated publication failed");
+        }, false);
+        ID3D12CommandList* lists[] = {recorded.Get()};
+        xrfg::report_dlss_motion_vector_submission(fixture.queue(), 1, lists);
+        return xrfg::dlss_motion_vector_publications();
+    };
+    // sX=1.0, sY=0.99, oX=0.02: left mx=5, right mx=263 (268-5), mw=268, mh=198
+    publish_skyrim(815, 5, 1, 268, 198, 0, 0, 400, 300, 400, 297, skyrim_out_99.Get(), 268.0F, 200.0F);
+    const auto sky_rel = publish_skyrim(816, 263, 1, 268, 198, 400, 0, 400, 300, 400, 297, skyrim_out_99.Get(), 268.0F, 200.0F);
+    const auto sky_left = xrfg::resolve_dlss_motion_vectors(skyrim_eye_xr.Get(), fixture.queue(), 0, sky_rel, sky_rel);
+    const auto sky_right = xrfg::resolve_dlss_motion_vectors(skyrim_eye_xr.Get(), fixture.queue(), 1, sky_rel, sky_rel);
+    require(sky_left && sky_right && sky_left->eye_count == 1 && sky_right->eye_count == 1 &&
+            sky_left->foveated_packed_match && sky_right->foveated_packed_match &&
+            sky_left->eyes[0] && sky_right->eyes[0] &&
+            sky_left->eyes[0]->stream == 815 && sky_right->eyes[0]->stream == 816 &&
+            sky_left->eyes[0]->output_x == 0 && sky_left->eyes[0]->output_width == 400 &&
+            sky_left->eyes[0]->output_height == 300 &&
+            sky_right->eyes[0]->output_x == 0 && sky_right->eyes[0]->output_width == 400 &&
+            sky_right->eyes[0]->output_height == 300 &&
+            sky_left->eyes[0]->motion_x == 0 && sky_left->eyes[0]->motion_y == 0 &&
+            sky_left->eyes[0]->motion_width == 268 && sky_left->eyes[0]->motion_height == 200 &&
+            sky_right->eyes[0]->motion_x == 268 && sky_right->eyes[0]->motion_y == 0 &&
+            sky_right->eyes[0]->motion_width == 268 && sky_right->eyes[0]->motion_height == 200 &&
+            sky_left->eyes[0]->depth_x == 0 && sky_left->eyes[0]->depth_y == 0 &&
+            sky_left->eyes[0]->depth_width == 400 && sky_left->eyes[0]->depth_height == 300 &&
+            sky_right->eyes[0]->depth_x == 400 && sky_right->eyes[0]->depth_y == 0 &&
+            sky_right->eyes[0]->depth_width == 400 && sky_right->eyes[0]->depth_height == 300,
+        "Skyrim VR single-eye foveated sY=0.99 streams did not preserve full-eye depth and expand DRS motion");
+    // Unknown eye (-1, e.g. UI quad swapchain of same size) must NOT match single-eye foveated.
+    require(!xrfg::resolve_dlss_motion_vectors(skyrim_eye_xr.Get(), fixture.queue(), -1),
+        "unknown eye swapchain falsely matched single-eye foveated streams");
+    xrfg::retire_dlss_motion_vector_stream(815);
+    xrfg::retire_dlss_motion_vector_stream(816);
+
+    // Single-eye swapchain with DRS-sized depth (e.g. Fallout 4 VR via SteamVR,
+    // sX=0.8, sY=0.7): both motion and depth expand to full DRS (268x200).
+    publish_skyrim(817, 32, 38, 214, 140, 32, 38, 214, 140, 320, 210, fov_out.Get(), 268.0F, 200.0F);
+    const auto fo4_se_rel = publish_skyrim(818, 289, 38, 214, 140, 289, 38, 214, 140, 320, 210, fov_out.Get(), 268.0F, 200.0F);
+    const auto fo4_se_left = xrfg::resolve_dlss_motion_vectors(skyrim_eye_xr.Get(), fixture.queue(), 0, fo4_se_rel, fo4_se_rel);
+    const auto fo4_se_right = xrfg::resolve_dlss_motion_vectors(skyrim_eye_xr.Get(), fixture.queue(), 1, fo4_se_rel, fo4_se_rel);
+    require(fo4_se_left && fo4_se_right && fo4_se_left->eye_count == 1 && fo4_se_right->eye_count == 1 &&
+            fo4_se_left->foveated_packed_match && fo4_se_right->foveated_packed_match &&
+            fo4_se_left->eyes[0]->depth_x == 0 && fo4_se_left->eyes[0]->depth_width == 268 &&
+            fo4_se_left->eyes[0]->depth_height == 200 &&
+            fo4_se_right->eyes[0]->depth_x == 268 && fo4_se_right->eyes[0]->depth_width == 268 &&
+            fo4_se_right->eyes[0]->depth_height == 200,
+        "single-eye swapchain foveated DRS depth did not expand to full DRS eye rect");
+    xrfg::retire_dlss_motion_vector_stream(817);
+    xrfg::retire_dlss_motion_vector_stream(818);
 
     // A CPU publication on another queue is insufficient. Only the actual
     // producer submission attaches the fence to the selected older snapshot.
@@ -6263,6 +6500,68 @@ void test_srgb_synthesis_preserves_brightness(
     }
 }
 
+void test_hdr_swapchain_formats(D3D12WarpFixture& fixture) {
+    constexpr UINT width = 256, height = 128;
+    const auto views = make_reprojection_views();
+    const auto run_case = [&](DXGI_FORMAT storage_format, DXGI_FORMAT view_format, const char* label) {
+        auto a = create_source_texture(fixture, width, height, storage_format);
+        auto b = create_source_texture(fixture, width, height, storage_format);
+        auto real_a = create_source_texture(fixture, width, height, storage_format);
+        auto real_b = create_source_texture(fixture, width, height, storage_format);
+        auto synthetic = create_source_texture(fixture, width, height, storage_format);
+        std::array<ID3D12Resource*, 2> sources{a.Get(), b.Get()};
+        std::array<ID3D12Resource*, 2> real{real_a.Get(), real_b.Get()};
+        std::array<ID3D12Resource*, 1> generated{synthetic.Get()};
+
+        auto history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+        require(operation_succeeded(history->initialize(fixture.device(), fixture.queue(),
+            sources, D3D12_RESOURCE_STATE_RENDER_TARGET)),
+            std::string(label) + ": history init failed");
+        xrfg::D3D12FrameSynthesizer synth;
+        require(operation_succeeded(synth.initialize(fixture.device(), fixture.queue(),
+            history, real, generated, view_format,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, xrfg::D3D12OpticalFlowBackend::fidelity_fx)),
+            std::string(label) + ": synthesizer init failed");
+
+        xrfg::D3D12HistoryCaptureTicket ca{}, cb{};
+        xrfg::D3D12FrameSynthesisTicket prime{}, pair{};
+        require(operation_succeeded(history->capture(0, &ca)) &&
+            operation_succeeded(history->commit(ca)) &&
+            operation_succeeded(synth.submit_prime(ca, views, 0, &prime)),
+            std::string(label) + ": prime failed");
+        require_frame_start_gate(synth, std::string(label) + " prime gate");
+        require(operation_succeeded(history->capture(1, &cb)) &&
+            operation_succeeded(history->commit(cb)) &&
+            operation_succeeded(synth.submit_pair(cb, views, views, 0, 1, &pair)),
+            std::string(label) + ": pair failed");
+        require_hresult(synth.wait_for_idle(), (std::string(label) + " idle drain").c_str());
+        require_hresult(history->invalidate(), (std::string(label) + " history invalidate").c_str());
+    };
+
+    run_case(DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT, "R16G16B16A16_TYPELESS/FLOAT");
+    run_case(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, "R16G16B16A16_FLOAT/FLOAT");
+    run_case(DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM, "R10G10B10A2_TYPELESS/UNORM");
+
+    // Verify mismatched storage/view format is still rejected with E_INVALIDARG.
+    auto a = create_source_texture(fixture, width, height, DXGI_FORMAT_R16G16B16A16_TYPELESS);
+    auto b = create_source_texture(fixture, width, height, DXGI_FORMAT_R16G16B16A16_TYPELESS);
+    auto real_a = create_source_texture(fixture, width, height, DXGI_FORMAT_R16G16B16A16_TYPELESS);
+    auto real_b = create_source_texture(fixture, width, height, DXGI_FORMAT_R16G16B16A16_TYPELESS);
+    auto synthetic = create_source_texture(fixture, width, height, DXGI_FORMAT_R16G16B16A16_TYPELESS);
+    std::array<ID3D12Resource*, 2> sources{a.Get(), b.Get()};
+    std::array<ID3D12Resource*, 2> real{real_a.Get(), real_b.Get()};
+    std::array<ID3D12Resource*, 1> generated{synthetic.Get()};
+    auto history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+    require(operation_succeeded(history->initialize(fixture.device(), fixture.queue(),
+        sources, D3D12_RESOURCE_STATE_RENDER_TARGET)), "mismatch history init failed");
+    xrfg::D3D12FrameSynthesizer mismatch;
+    require(mismatch.initialize(fixture.device(), fixture.queue(), history, real, generated,
+        DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        xrfg::D3D12OpticalFlowBackend::fidelity_fx) == E_INVALIDARG,
+        "mismatched R16G16B16A16_TYPELESS / R8G8B8A8_UNORM was not rejected with E_INVALIDARG");
+    fixture.require_no_debug_errors();
+}
+
 
 static void await_rife_model(xrfg::D3D12FrameSynthesizer& synth,xrfg::D3D12SwapchainHistory& history,
     const ReprojectionViews& views,xrfg::D3D12HistoryCaptureTicket& ca,xrfg::D3D12HistoryCaptureTicket& cb,
@@ -7513,6 +7812,84 @@ int main(int argc, char** argv) {
             sc_fixture.require_no_debug_errors();
             return 0;
         }
+        if (argc>1 && std::string_view(argv[1])=="hybrid-hud-tuning") {
+            D3D12WarpFixture tune_fixture(true);
+            const auto backend = xrfg::D3D12OpticalFlowBackend::fidelity_fx;
+            // 1. DCS daylight green HUD (isoluminant over bright clouds): default 50%/Balanced
+            //    must already beat OFF via always-on chroma detection; 85%/Wide must stay strong.
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            xrfg::set_hybrid_hud_fix(false);
+            const auto dcs_off = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_green, backend, false, 3);
+            xrfg::set_hybrid_hud_fix(true);
+            const auto dcs_def = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_green, backend, false, 3);
+            xrfg::set_hybrid_hud_tuning(85, 2);
+            const auto dcs_high = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_green, backend, false, 3);
+            std::cout << "DCS daylight green | OFF hud=" << dcs_off.hud_mae << " wake=" << dcs_off.wake_mae << " ghost=" << dcs_off.ghost_px
+                      << " | DEF(50/Bal) hud=" << dcs_def.hud_mae << " wake=" << dcs_def.wake_mae << " ghost=" << dcs_def.ghost_px
+                      << " | HIGH(85/Wide) hud=" << dcs_high.hud_mae << " wake=" << dcs_high.wake_mae << " ghost=" << dcs_high.ghost_px << '\n';
+            require(dcs_def.hud_mae < dcs_off.hud_mae * 0.5 && dcs_def.wake_mae < dcs_off.wake_mae * 0.6,
+                "Always-on chroma detection must stabilize daylight green HUD at default 50%/Balanced");
+            require(dcs_high.hud_mae <= dcs_def.hud_mae + 0.5 && dcs_high.wake_mae <= dcs_def.wake_mae + 0.5,
+                "High Strength + Wide margin must keep daylight green HUD clean");
+
+            // 2. DCS daylight cockpit HUD during head + stick turn (always-on cockpit compensation + chroma).
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            xrfg::set_hybrid_hud_fix(false);
+            const auto dcs_cockpit_off = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_cockpit_turn, backend, false, 3);
+            xrfg::set_hybrid_hud_fix(true);
+            const auto dcs_cockpit_def = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_cockpit_turn, backend, false, 3);
+            xrfg::set_hybrid_hud_tuning(85, 2);
+            const auto dcs_cockpit_high = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_cockpit_turn, backend, false, 3);
+            std::cout << "DCS daylight cockpit turn | OFF hud=" << dcs_cockpit_off.hud_mae << " wake=" << dcs_cockpit_off.wake_mae
+                      << " | DEF(50/Bal) hud=" << dcs_cockpit_def.hud_mae << " wake=" << dcs_cockpit_def.wake_mae
+                      << " | HIGH(85/Wide) hud=" << dcs_cockpit_high.hud_mae << " wake=" << dcs_cockpit_high.wake_mae << '\n';
+            require(dcs_cockpit_def.hud_mae < dcs_cockpit_off.hud_mae * 0.6,
+                "Always-on cockpit head-turn compensation + chroma must stabilize daylight cockpit HUD");
+
+            // 3. Wide bloom 6 px skirt: Tight (0) -> Balanced (1) -> Max (3) progressively cuts halo/wake ghosts.
+            xrfg::set_hybrid_hud_fix(true);
+            xrfg::set_hybrid_hud_tuning(50, 0);
+            const auto bloom_tight = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::wide_bloom_6px, backend, false, 3);
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            const auto bloom_bal = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::wide_bloom_6px, backend, false, 3);
+            xrfg::set_hybrid_hud_tuning(50, 3);
+            const auto bloom_max = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::wide_bloom_6px, backend, false, 3);
+            std::cout << "Wide bloom 6px | Tight halo=" << bloom_tight.halo_mae << " wake=" << bloom_tight.wake_mae << " ghost=" << bloom_tight.ghost_px
+                      << " | Bal halo=" << bloom_bal.halo_mae << " wake=" << bloom_bal.wake_mae << " ghost=" << bloom_bal.ghost_px
+                      << " | Max halo=" << bloom_max.halo_mae << " wake=" << bloom_max.wake_mae << " ghost=" << bloom_max.ghost_px << '\n';
+            require(bloom_max.wake_mae <= bloom_bal.wake_mae && bloom_bal.wake_mae <= bloom_tight.wake_mae,
+                "Edge margin Tight -> Balanced -> Max must reduce wide-bloom wake ghosts");
+
+            // 4. DCS moving green horizon bar (+2 px/frame) over fast-moving clouds (+18 px/frame):
+            //    moving-stroke tracking must preserve the bar and cut wake ghosts vs OFF.
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            xrfg::set_hybrid_hud_fix(false);
+            const auto dcs_move_off = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_moving_horizon_bar, backend, false, 3);
+            xrfg::set_hybrid_hud_fix(true);
+            const auto dcs_move_def = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_moving_horizon_bar, backend, false, 3);
+            std::cout << "DCS moving horizon bar (+2px/f over +18px clouds) | OFF hud=" << dcs_move_off.hud_mae
+                      << " wake=" << dcs_move_off.wake_mae << " ghost=" << dcs_move_off.ghost_px
+                      << " | DEF(50/Bal) hud=" << dcs_move_def.hud_mae << " wake=" << dcs_move_def.wake_mae
+                      << " ghost=" << dcs_move_def.ghost_px << '\n';
+            require(dcs_move_def.hud_mae < dcs_move_off.hud_mae * 0.50,
+                "Moving HUD stroke tracking must preserve a moving green horizon bar over fast-moving clouds");
+            require(dcs_move_def.wake_mae < dcs_move_off.wake_mae * 0.85,
+                "Moving HUD stroke exclusion must suppress cloud-dragged ghosts");
+
+            // 5. Textured no-HUD false-positive guard across 50% and 85%.
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            const auto nohud_def = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::textured_no_hud, backend, false, 3);
+            xrfg::set_hybrid_hud_tuning(85, 2);
+            const auto nohud_high = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::textured_no_hud, backend, false, 3);
+            std::cout << "Textured no-HUD | DEF wake=" << nohud_def.wake_mae << " | HIGH(85/Wide) wake=" << nohud_high.wake_mae << '\n';
+            require(nohud_def.wake_mae < 2.0 && nohud_high.wake_mae < 3.0,
+                "High HUD strength must not corrupt moving textured world scenes without a HUD");
+
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            xrfg::set_hybrid_hud_fix(false);
+            tune_fixture.require_no_debug_errors();
+            return 0;
+        }
         if (argc>1 && std::string_view(argv[1])=="r19-camera") {
             D3D12WarpFixture camera_fixture(true);
             for (const auto path : {SyntheticCameraPath::flow,SyntheticCameraPath::vectors,SyntheticCameraPath::nvidia,SyntheticCameraPath::native,SyntheticCameraPath::hybrid}) {
@@ -7730,6 +8107,12 @@ int main(int argc, char** argv) {
                 xrfg::D3D12OpticalFlowBackend::fidelity_fx,true);
             fixture.require_no_debug_errors();
             std::cout<<"Packed game vectors: both eyes consumed, opposite motion, output-space scaling and work-slot reuse passed\n";
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "hdr-swapchain-formats") {
+            D3D12WarpFixture fixture;
+            test_hdr_swapchain_formats(fixture);
+            std::cout << "D3D12 HDR/10-bit typeless swapchain format tests passed\n";
             return 0;
         }
         if (argc > 1 && std::string_view(argv[1]) == "release-bound-guides") {

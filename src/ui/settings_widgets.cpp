@@ -1,6 +1,7 @@
 #include <optional>
 #include "xrfg/presented_output_rate.hpp"
 #include "xrfg/settings_widgets.hpp"
+#include "xrfg/foveated_math.hpp"
 #include "xrfg/realvr_aspect_scope.hpp"
 #include "xrfg/gpu_route_support.hpp"
 #include "xrfg/rife_resolution.hpp"
@@ -466,6 +467,7 @@ constexpr Help kHelpResolution{"Flow resolution","Changes motion estimation only
 constexpr Help kHelpBidirectional{"Bidirectional flow","Estimates motion in both directions."};
 constexpr Help kHelpMotion{"Motion source","Optical flow, or the game's own motion vectors."};
 constexpr Help kHelpPacing{"Pacing","Framework bypasses director pacing. Director uses only the final director. Changes apply live after queued frames complete."};
+constexpr Help kHelpPacingPriority{"Pacing Priority","Low Latency (Default): prioritize latency, might cause more stutters.\nSmooth CPU: Reduces CPU stutters at the cost of ~1 frame of latency. Helps smooth stutters in MSFS 2024.\n\nOnly relevant for multi-threaded games"};
 constexpr Help kHelpPacingAdvanced{"Pacing","Framework bypasses director pacing. Director uses only the final director. Framework+director combines both. Changes apply live after queued frames complete."};
 constexpr Help kHelpBuffer{"Increase buffer","SteamVR: an adaptive timing reserve near full refresh. Framework uses 3 deliveries instead of 2; Director uses 4 instead of 3. Independent of Fast mode. Other private runtimes change capacity only. Changes apply after queued frames complete."};
 constexpr Help kHelpFast{"Fast mode","Lower VRAM and latency, may reduce performance. Uses private synthesis textures and fewer XR swapchains. No effect with Luke Ross. At 3X and 4X it keeps the output capacity they need, so the VRAM saving may be limited."};
@@ -474,11 +476,13 @@ constexpr Help kHelpRifeMultiplier{"Multiplier","3X and 4X require supported pri
 constexpr Help kHelpRifeModel{"RIFE model","Installed compatible model weights."};
 constexpr Help kHelpDepth{"Thin object fix","Uses the game's depth to keep thin near objects (bars, poles, wires) solid in generated frames. Costs GPU time at high resolutions."};
 constexpr Help kHelpHud{"HUD fix","Keeps a HUD and cockpit instruments steady in generated frames, instead of smearing or doubling with the scene when you turn. The effect depends on the game: designed first for Star Citizen, and most useful at 3X and 4X. Uses additional GPU time."};
+constexpr Help kHelpHudStrength{"HUD strength","Controls how aggressively faint, translucent, or daylight HUD lines are detected and held (50% default). Increase for dim or daylight cockpit HUDs (e.g. DCS); decrease if world edges briefly stick during turns. Live."};
+constexpr Help kHelpHudMargin{"HUD edge margin","How far around detected HUD lines background warping is blocked (Exclude-only; does not freeze surrounding scenery). Tight: +-2 px. Balanced: +-4 px on bright HUDs (default). Wide: +-4 px on all detected HUD strokes (helps dim/daylight AA fringes). Max: +-6 px on bright bloom + +-4 px on all strokes. Live."};
 constexpr Help kHelpPreset{"DLSS-G preset","C uses Lite blending; A uses Full quality. If the driver rejects C, OFXR tries A. A saved request does not verify the model loaded by NVIDIA; global overrides may still apply."};
 constexpr Help kHelpGenerated{"Generated resolution","Resolution of DLSS-G generated frames. Requires compatible NVIDIA DLSS-G hardware and runtime."};
 constexpr Help kHelpMethod{"Reconstruction","Rebuilds the eye the game skipped this frame. Supported with compatible Luke Ross mods and UEVR (Alternating/AFR) with DLSS enabled. Applies live; frame generation and Neural Rendering stay independent."};
 constexpr Help kHelpOsr{"OSR","OFXR Stereo Reconstruction. OFXR renders the missing eye itself from the real eye's colour and depth, the camera of both eyes, and that eye's own previous frame. Supported with compatible Luke Ross mods and UEVR (Alternating/AFR) with DLSS enabled."};
-constexpr Help kHelpOfr{"AER Frame Gen","Works best with Luke Ross, UEVR (Alternating/AFR) and Mutar mods, and may also work with other alternate-eye games. These games render one eye at a time; AER Frame Gen generates the missing eye for quality approaching full stereo.\n\nUEVR (Alternating/AFR): use the latest UEVR nightly and enable Ghosting Fix for Hybrid and DLSS-G. With OpticalFlow-only it is optional, and turning it off avoids single-eye DLSS shimmer on stock UEVR in some games.\n\nIf one eye still resets or shimmers with Ghosting Fix on (e.g. Atomic Heart), use PureDark's UEVR fork with Ghosting Fix and Bootstrap Separate View States enabled, save config, and restart."};
+constexpr Help kHelpOfr{"AER Frame Gen","Works best with Luke Ross, UEVR (Alternating/AFR) and Mutar mods, and may also work with other alternate-eye games. These games render one eye at a time; AER Frame Gen generates the missing eye for quality approaching full stereo.\n\nModes:\n- Stereo only (1X FPS): fills the missing eye at native FPS (no FPS boost).\n- Stereo + 2X FPS: fills the missing eye and inserts an extra stereo frame to double FPS.\n\nGame (AER):     L | R | L | R\nStereo (1X):    L+gR | gL+R | L+gR | gL+R\nStereo+2X FPS:  L+gR | gL+gR | gL+R | gL+gR\n\nUEVR (Alternating/AFR): use the latest UEVR nightly and enable Ghosting Fix for Hybrid and DLSS-G. With OpticalFlow-only it is optional, and turning it off avoids single-eye DLSS shimmer on stock UEVR in some games.\n\nIf one eye still resets or shimmers with Ghosting Fix on (e.g. Atomic Heart), use PureDark's UEVR fork with Ghosting Fix and Bootstrap Separate View States enabled, save config, and restart."};
 constexpr Help kHelpOfrSwap{"Swap","Reverses which eye is assumed older. Does not exchange left and right images. Re-primes both histories."};
 constexpr Help kHelpAfw{"AFW","Legacy. Reconstructs the missing eye with the AFW provider. Luke Ross only."};
 constexpr Help kHelpOnly{"Frame Reconstruction only","Removes frame generation from the pipeline. Each application frame goes straight to the headset, and only the missing eye is reconstructed. The best choice for latency."};
@@ -489,28 +493,32 @@ constexpr Help kHelpDebug{"Debug framewarp","Tints previous-frame pixels green a
 constexpr Help kHelpShading{"AFW shading rate","Beta6: reduces Combined warping work; output resolution stays unchanged. A quality change rebuilds AFW history while the game stays open."};
 constexpr Help kHelpIgnore{"Ignore motion","Threshold for ignoring per-object motion vectors."};
 constexpr Help kHelpDilation{"Depth dilation","Reduces ghosting and flicker, with less precise object silhouettes. Off by default."};
-constexpr Help kHelpNeural{"Neural Rendering","Runs NVIDIA's model on compatible DLSS frames."};
+constexpr Help kHelpNeural{"Neural Rendering","Runs NVIDIA's Neural Rendering model. Post-tonemap works on both DLSS and non-DLSS OpenXR games (using built-in optical flow when DLSS guides are absent)."};
 constexpr Help kHelpSecondPass{"2x NR","Runs Neural Rendering twice with the same settings and working resolution. Uses additional GPU time and VRAM."};
 constexpr Help kHelpBeforeSr{"Before SR","Runs the model before super resolution."};
 constexpr Help kHelpFps{"On-screen FPS counter","Shows the counter in the headset."};
 constexpr Help kHelpCounter{"Counter type","Fixed corners, or Elliottate's meter on the controller or stuck to the bottom of your view."};
+constexpr Help kHelpConfineCursor{"Confine mouse to game window","Keeps the desktop mouse pointer inside the game window while it has focus (both during play and in menus), preventing accidental clicks outside the window. Releases automatically on Alt+Tab, focus loss, or when the VR dashboard opens."};
 constexpr Help kHelpJson{"Export status.json","Provides live status to other apps or mods that need it, such as autoFPS for MSFS 2024. Keeps FPS and latency readings active when all panels are closed."};
 constexpr Help kHelpLogging{"Diagnostic logging","Writes flight logs. Can be switched during the current game session."};
 constexpr Help kHelpAuto{"Auto pick best one","On completion, keeps the best valid result instead of restoring your settings."};
-constexpr Help kHelpSuite{"Automatic tests","7.5 seconds per configuration. Close the menu and keep the same test scene. Stop restores your settings."};
+constexpr Help kHelpStopAtRefresh{"Stop once refresh is reached","Skips remaining 3X and 4X tests as soon as a 2X (or OSR-only) test locks full headset refresh. Turn off for an exhaustive 2X/3X/4X comparison."};
+constexpr Help kHelpSuite{"Automatic tests","10 seconds per configuration (2.5 s settling + 7.5 s measured). Close the menu and keep the same test scene. Stop restores your settings."};
 constexpr Help kHelpOutput{"Output FPS","SteamVR uses compositor presents. VDXR and Pimax OpenXR use successful content submissions to the native runtime. Empty or failed submissions are excluded. Native OpenXR acceptance does not measure physical headset scanout."};
 constexpr Help kHelpLukeOutput{"New submitted FPS","Distinct new images accepted by the OpenXR runtime per second; held images and repeats excluded. This measures delivery to the runtime, not physical headset scanout. N/A only when source identity is unavailable."};
 constexpr Help kHelpReal{"Real","Successfully submitted real frames. Luke OFXR counter preserved; AFW-only held source identities are excluded."};
 constexpr Help kHelpGeneratedRate{"Generated","Successfully submitted generated frames with native GPU confirmation."};
+constexpr Help kHelpRealEyes{"Real eyes","Real eye images per second. In AER Stereo (1X FPS), each stereo frame combines 1 real eye and 1 generated eye (e.g. 45 + 45 = 90 stereo FPS)."};
+constexpr Help kHelpGenEyes{"Gen eyes","Generated eye images per second. In AER Stereo (1X FPS), fills the missing eye on every frame (1X FPS); in AER 2X FPS, also supplies the extra stereo frame."};
 constexpr Help kHelpHzSteam{"Display Hz","SteamVR physical display frequency."};
 constexpr Help kHelpHzOpenXr{"Display Hz","OpenXR shortest observed predicted display period; may reflect runtime throttling."};
 
 constexpr std::array<Card,5> kRoutes{{
+    {"Hybrid","Recommended",false,{"Hybrid","Likely the best default mode for most people: combines DLSS game motion vectors with optical flow. Falls back to Optical Flow automatically if DLSS is unavailable, with only a slightly higher cost."}},
     {"OpticalFlow","Fast",false,{"OpticalFlow","Optical flow only, no game vectors needed."}},
-    {"RIFE","Slow",false,{"RIFE","NVIDIA uses CUDA/TensorRT. Radeon Vulkan uses RIFE 4.4 with device-specific preparation. Requires the matching RIFE runtime installed in AppData. Radeon hardware validation is pending."}},
-    {"Hybrid","Needs DLSS",false,{"Hybrid","Game motion vectors plus optical flow. If game guides are unavailable or rejected, it uses optical flow alone."}},
+    {"DLSS-G","Needs DLSS",false,{"DLSS-G","Uses game motion vectors and depth, and needs compatible NVIDIA hardware and runtime."}},
     {"FSR 3.1","Needs DLSS",false,{"FSR 3.1","Uses game motion vectors and depth, so the game must run DLSS. Slow."}},
-    {"DLSS-G","Needs DLSS",false,{"DLSS-G","Uses game motion vectors and depth, and needs compatible NVIDIA hardware and runtime."}}}};
+    {"RIFE","Slow",false,{"RIFE","NVIDIA uses CUDA/TensorRT. Radeon Vulkan uses RIFE 4.4 with device-specific preparation. Requires the matching RIFE runtime installed in AppData. Radeon hardware validation is pending."}}}};
 constexpr Card kEngineFidelity{"FidelityFX","Optical Flow",false,{"FidelityFX","Optical flow generation. Offers Flow resolution only."}};
 constexpr Card kEngine021{"Nvidia 0.2.1","Low latency, low compat",false,{"Nvidia 0.2.1","Low latency, low compatibility."}};
 constexpr Card kEngine0213{"Nvidia 0.2.13","Medium latency, high compat",false,{"Nvidia 0.2.13","Medium latency, high compatibility. Stops at 3X."}};
@@ -671,7 +679,7 @@ bool generation(Panel& p) {
         changed|=toggle_row(p,"Swap","AER Swap",draft.ofr_swap,kHelpOfrSwap,!draft.ofr_enabled);
     }
     if(draft.ofr_enabled && controls_enabled) {
-        notice(p,Tone::idle,"AER framegen uses the selected generator, quality and pacing. OSR/AFW are bypassed while framegen is enabled.");
+        notice(p,Tone::idle,"AER Frame Gen replaces OSR/AFW by generating the missing eye for full stereo. Select Stereo + 2X FPS below if you also want to double FPS.");
         if(state.connected) {
             const auto now=GetTickCount64();
             if(state.runtime.aer_input_warning && state.runtime.applied_revision==state.revision &&
@@ -697,12 +705,16 @@ bool generation(Panel& p) {
     const bool no_vectors=state.connected && (interface_vectors_text(state,GetTickCount64())=="None" ||
         (draft.ofr_enabled && !state.runtime.upscaler_depth));
     auto routes=kRoutes;
-    if(radeon){routes[4].disabled=true;routes[4].tag="NVIDIA GPU required";}
-    for(int i=2;i<5;++i)if(no_vectors&&!routes[i].disabled) {routes[i].tag="No DLSS";routes[i].warn=true;}
-    if(reconstruction_source(state.runtime) && draft.afw_mode!=0 && !draft.ofr_enabled) {
-        for(int i:{3,4}) {
-            routes[i].disabled=true;routes[i].warn=false;routes[i].tag="Unavailable with OSR/AFW";
-            routes[i].help={routes[i].name,"This generator needs native stereo guides. With OSR/AFW use OpticalFlow, RIFE or Hybrid; AER framegen can use native vector generators."};
+    if(radeon){routes[generation_ui_index(2)].disabled=true;routes[generation_ui_index(2)].tag="NVIDIA GPU required";}
+    for(int mode:{3,2,1}) {
+        const int idx=generation_ui_index(mode);
+        if(no_vectors&&!routes[idx].disabled) {routes[idx].tag="No DLSS";routes[idx].warn=true;}
+    }
+    if(state.connected && reconstruction_source(state.runtime) && draft.afw_mode!=0 && !draft.ofr_enabled) {
+        for(int mode:{2,1}) {
+            const int idx=generation_ui_index(mode);
+            routes[idx].disabled=true;routes[idx].warn=false;routes[idx].tag="Unavailable with OSR/AFW";
+            routes[idx].help={routes[idx].name,"This generator needs native stereo guides. With OSR/AFW use Hybrid, OpticalFlow or RIFE; AER framegen can use native vector generators."};
         }
     }
     int selected_generation=generation_ui_index(draft.frame_generation);
@@ -710,19 +722,71 @@ bool generation(Panel& p) {
         select_generation(draft,generation_from_ui(selected_generation),draft.backend);
         changed=true;
     }
+    if(draft.frame_generation==3 && state.connected && state.runtime.generation_mode==3 && !state.runtime.provider_error &&
+        (interface_state_text(state)=="Fallback" ||
+         (draft.ofr_enabled && interface_aer_active(state,GetTickCount64()) &&
+          state.runtime.motion_source==1 && state.runtime.generation_state!=GenerationState::ready))) {
+        notice(p,Tone::warn,"DLSS vectors missing - Hybrid is using optical flow fallback.");
+    }
 
     const bool djules=!draft.independent_pacing && draft.frame_generation==0 && draft.backend==3;
     const bool dlssg=draft.frame_generation==2;
-    if(draft.independent_pacing && draft.ofr_enabled) {
-        int multiplier=(draft.frame_generation==4?draft.rife_multiplier:draft.frame_multiplier)==4?1:0;
-        constexpr Help aer_four{"AER multiplier","2X reconstructs the alternating eye. 4X also generates a complete stereo pair between coherent reconstructed pairs. Additional GPU work; 3X is unavailable."};
-        if(segmented(p,"Multiplier","AER multiplier",multiplier,{{"2X"},{"4X"}},aer_four)) {
-            if(draft.frame_generation==4)draft.rife_multiplier=multiplier?4:2;
-            else draft.frame_multiplier=multiplier?4:2;
+    const bool fsr=draft.frame_generation==1;
+    const bool auto_eligible=auto_multiplier_route(draft) && !(state.connected && (reconstruction_source(state.runtime) || state.runtime.afw_only_session));
+    constexpr Help kHelpAutoMultiplier{"Auto multiplier","Automatically adjusts the frame generation multiplier (Independent pacing only; disabled for AER and OSR) to maintain headset FPS, stepping back down when CPU and GPU headroom return."};
+    constexpr Help kHelpAutoAllow1x{"Allow 1X (passthrough)","Start at 1X and drop to warm native passthrough (no generated frames) when native FPS can hold headset Hz. When off, Auto starts at 2X and stays between 2X and Max."};
+    constexpr Help kHelpAutoMax{"Max multiplier","Highest multiplier Auto is allowed to step up to when frame time exceeds the headset budget."};
+    const auto render_auto_options=[&](bool allow_ceiling_picker,unsigned hw_cap) {
+        if(allow_ceiling_picker) {
+            if(toggle_row(p,"Allow 1X (passthrough)","Allow 1X (passthrough)",draft.auto_allow_1x,kHelpAutoAllow1x)) {
+                if(!draft.auto_allow_1x && draft.auto_max_multiplier<3) draft.auto_max_multiplier=3;
+                changed=true;
+            }
+            const bool two_disabled=!draft.auto_allow_1x;
+            int max_idx=std::clamp(draft.auto_max_multiplier,2,4)-2;
+            if(two_disabled && max_idx==0) { max_idx=1; draft.auto_max_multiplier=3; }
+            if(segmented(p,"Max multiplier","Auto max multiplier",max_idx,{{"2X",two_disabled},{"3X"},{"4X"}},kHelpAutoMax)) {
+                draft.auto_max_multiplier=max_idx+2;
+                changed=true;
+            }
+        }
+        if(state.connected && state.runtime.auto_multiplier_active) {
+            const unsigned min_m=(fsr || draft.auto_allow_1x) ? 1U : 2U;
+            unsigned max_m=fsr ? 2U : static_cast<unsigned>(std::clamp(draft.auto_max_multiplier,2,4));
+            if(hw_cap>=2U) max_m=std::min(max_m,hw_cap);
+            char status_buf[128]{};
+            std::snprintf(status_buf,sizeof(status_buf),"Auto active: currently %uX (range %uX-%uX)",
+                std::clamp(state.runtime.frame_multiplier,1U,4U),min_m,std::max(min_m,max_m));
+            reason(p,status_buf);
+        } else if(dlssg && draft.auto_max_multiplier>=4) {
+            reason(p,"4X requires a GPU with DLSS multi-frame generation; otherwise Auto caps at the highest multiplier the GPU supports.");
+        }
+    };
+    if(draft.ofr_enabled) {
+        const bool can_double=draft.independent_pacing;
+        int aer_mode=(can_double && (draft.frame_generation==4?draft.rife_multiplier:draft.frame_multiplier)==4)?1:0;
+        constexpr Help kHelpAerStereo{"Stereo only (1X FPS)","Generates the missing eye so every frame is full stereo without increasing headset FPS (e.g. 90 AER submissions -> 90 stereo FPS). Internally 2X per-eye synthesis."};
+        constexpr Help kHelpAerDouble{"Stereo + 2X FPS","Generates the missing eye and inserts a complete synthetic stereo pair between reconstructed pairs to double headset FPS (e.g. 45 AER submissions -> 90 stereo FPS). Internally 4X per-eye synthesis; uses additional GPU work."};
+        std::array<Card,2> aer_cards{{
+            {"Stereo only","1X FPS - fills missing eye",false,kHelpAerStereo,false},
+            {"Stereo + 2X FPS",can_double ? "2X FPS - fills eye & doubles FPS" : "Requires Independent pacing",false,kHelpAerDouble,!can_double}}};
+        group_title(p,"AER output");
+        if(cards(p,"AER mode",aer_mode,aer_cards)) {
+            if(draft.frame_generation==4)draft.rife_multiplier=aer_mode?4:2;
+            else draft.frame_multiplier=aer_mode?4:2;
             changed=true;
         }
-        if(multiplier && state.connected) {
-            constexpr const char* stages[]{"4X stereo stage: off","4X stereo stage: warming up","4X stereo stage: generated pair ready","4X stereo stage: unavailable; coherent 2X retained"};
+        const int hz=(state.connected && state.runtime.telemetry.display_hz>0.5F)
+            ? static_cast<int>(std::lround(state.runtime.telemetry.display_hz)) : 90;
+        const int half_hz=std::max(1,(hz+1)/2);
+        char preview[160]{};
+        if(aer_mode)
+            std::snprintf(preview,sizeof(preview),"Generates the missing eye and inserts an extra stereo frame to double FPS (e.g. %d AER -> %d stereo FPS). Higher GPU cost.",half_hz,hz);
+        else
+            std::snprintf(preview,sizeof(preview),"Generates the missing eye for smooth stereo — no FPS boost (e.g. %d AER -> %d stereo FPS).",hz,hz);
+        reason(p,preview);
+        if(aer_mode && state.connected) {
+            constexpr const char* stages[]{"2X FPS stage: off","2X FPS stage: warming up","2X FPS stage: active","2X FPS stage: unavailable; staying at Stereo (1X FPS)"};
             reason(p,stages[std::min(state.runtime.independent_aer_double_state,3U)]);
         }
     } else if(draft.frame_generation==4) {
@@ -730,28 +794,61 @@ bool generation(Panel& p) {
         if(segmented(p,"Multiplier","RIFE multiplier",multiplier,{{"2X"},{"3X",draft.ofr_enabled},{"4X",draft.ofr_enabled}},kHelpRifeMultiplier)) {
             draft.rife_multiplier=multiplier+2;changed=true;
         }
+    } else if(fsr && auto_eligible) {
+        int multiplier=draft.auto_multiplier ? 0 : 1;
+        if(segmented(p,"Multiplier","FSR multiplier",multiplier,{{"Auto (1X-2X)"},{"2X"}},kHelpAutoMultiplier)) {
+            draft.auto_multiplier=(multiplier==0);
+            if(draft.auto_multiplier){draft.auto_allow_1x=true;draft.auto_max_multiplier=2;}
+            changed=true;
+        }
+        if(draft.auto_multiplier) render_auto_options(false,2U);
     } else if(djules||dlssg) {
         // DLSS-G also offers 4X (multi-frame generation), saved as its
         // frame_multiplier; 0.2.13 stops at 3X.
-        int multiplier=draft.ofr_enabled?0:dlssg && draft.frame_multiplier==4 ? 2 : draft.triple_frame_gen ? 1 : 0;
+        const bool show_auto=dlssg && auto_eligible;
+        int multiplier=show_auto && draft.auto_multiplier ? 0
+            : (draft.ofr_enabled?0:dlssg && draft.frame_multiplier==4 ? 2 : draft.triple_frame_gen ? 1 : 0) + (show_auto ? 1 : 0);
         const bool locked=draft.lower_vram && !draft.separate_synthesis;
-        const bool picked=dlssg
+        const bool picked=show_auto
+            ? segmented(p,"Multiplier","Multiplier",multiplier,{{"Auto"},{"2X"},{"3X"},{"4X"}},kHelpAutoMultiplier,locked)
+            : dlssg
             ? segmented(p,"Multiplier","Multiplier",multiplier,{{"2X"},{"3X",draft.ofr_enabled},{"4X",draft.ofr_enabled}},kHelpMultiplier,locked)
             : segmented(p,"Multiplier","Multiplier",multiplier,{{"2X"},{"3X",draft.ofr_enabled}},kHelpMultiplier,locked);
         if(picked) {
-            draft.triple_frame_gen=multiplier>=1;
-            if(dlssg)draft.frame_multiplier=multiplier==2 ? 4 : 2;
+            if(show_auto && multiplier==0) {
+                draft.auto_multiplier=true;
+            } else {
+                const int fixed_idx=show_auto ? multiplier-1 : multiplier;
+                draft.auto_multiplier=false;
+                draft.triple_frame_gen=fixed_idx>=1;
+                if(dlssg)draft.frame_multiplier=fixed_idx==2 ? 4 : 2;
+            }
             changed=true;
         }
-        if(dlssg && multiplier==2)
+        if(show_auto && draft.auto_multiplier) {
+            render_auto_options(true,state.connected ? state.runtime.dlssg_max_multiplier : 0U);
+        } else if(dlssg && (show_auto ? multiplier==3 : multiplier==2))
             reason(p,"4X needs a GPU with DLSS multi-frame generation and a supported session on private SteamVR or native OpenXR, including compatible Luke Ross OSR/AFW; otherwise it runs at the highest multiplier the session supports.");
     } else if(optical_multiplier_route(draft)) {
         // Saved per route: each OFXR engine and Hybrid keep their own.
-        int multiplier=draft.ofr_enabled?0:std::clamp(draft.frame_multiplier,2,4)-2;
-        if(segmented(p,"Multiplier","Multiplier",multiplier,{{"2X"},{"3X",draft.ofr_enabled},{"4X",draft.ofr_enabled}},kHelpMultiplier)) {
-            draft.frame_multiplier=multiplier+2;changed=true;
+        const bool show_auto=auto_eligible;
+        int multiplier=show_auto && draft.auto_multiplier ? 0
+            : (draft.ofr_enabled?0:std::clamp(draft.frame_multiplier,2,4)-2) + (show_auto ? 1 : 0);
+        const bool picked=show_auto
+            ? segmented(p,"Multiplier","Multiplier",multiplier,{{"Auto"},{"2X"},{"3X"},{"4X"}},kHelpAutoMultiplier)
+            : segmented(p,"Multiplier","Multiplier",multiplier,{{"2X"},{"3X",draft.ofr_enabled},{"4X",draft.ofr_enabled}},kHelpMultiplier);
+        if(picked) {
+            if(show_auto && multiplier==0) {
+                draft.auto_multiplier=true;
+            } else {
+                draft.auto_multiplier=false;
+                draft.frame_multiplier=(show_auto ? multiplier-1 : multiplier)+2;
+            }
+            changed=true;
         }
-        if(!draft.independent_pacing && !draft.ofr_enabled&&draft.frame_multiplier>2)
+        if(show_auto && draft.auto_multiplier) {
+            render_auto_options(true,4U);
+        } else if(!draft.independent_pacing && !draft.ofr_enabled&&draft.frame_multiplier>2)
             reason(p,"Needs a supported session on private SteamVR or native OpenXR; compatible Luke Ross OSR/AFW sessions are included.");
     }
 
@@ -828,6 +925,10 @@ bool generation(Panel& p) {
         show_flow=true;nvidia_flow=draft.hybrid_backend!=0;
         changed|=toggle_row(p,"Thin object fix","Thin object fix",draft.hybrid_depth_search,kHelpDepth);
         changed|=toggle_row(p,"HUD fix","HUD fix",draft.hybrid_hud_fix,kHelpHud);
+        if(draft.hybrid_hud_fix) {
+            changed|=slider_int(p,"HUD strength","HUD strength",draft.hybrid_hud_strength,0,100,"%d%%",kHelpHudStrength);
+            changed|=segmented(p,"HUD edge margin","HUD edge margin",draft.hybrid_hud_margin,{{"Tight"},{"Balanced"},{"Wide"},{"Max"}},kHelpHudMargin);
+        }
     }
 
     if(state.runtime.luke_detected && draft.afw_mode!=0 && !(draft.ofr_enabled && draft.enabled) &&
@@ -858,6 +959,14 @@ bool generation(Panel& p) {
         notice(p,Tone::warn,"Restart the game to apply the selected delivery route.");
     }
     ImGui::BeginDisabled(!controls_enabled);
+    if(draft.independent_pacing) {
+        const bool single_threaded=state.connected && state.runtime.app_thread_model==1;
+        int priority=single_threaded ? 0 : std::clamp(draft.pacing_priority,0,1);
+        if(segmented(p,"Pacing Priority","Pacing Priority",priority,{{"Low Latency (Default)"},{"Smooth CPU"}},kHelpPacingPriority,single_threaded)) {
+            draft.pacing_priority=priority;changed=true;
+        }
+        if(single_threaded)reason(p,"disabled for single-threaded game");
+    }
     if(draft.advanced_mode && !draft.independent_pacing) {
     int pacing=framework_only ? 0 : draft.pacing_mode;
     const bool picked_pacing=draft.advanced_mode
@@ -957,7 +1066,8 @@ bool framewarp(Panel& p) {
     const bool osr=draft.luke_osr==2;
     const bool aer=draft.ofr_enabled && draft.enabled;
     const char* source=!state.connected ? "No active game" : r.luke_detected ? "Luke Ross detected" :
-        r.uevr_osr ? "UEVR Alternating/AFR detected" : "No compatible Luke Ross or UEVR AFR game detected";
+        r.uevr_osr ? "UEVR Alternating/AFR detected" :
+        r.reframework_osr ? "REFramework AFR detected" : "No compatible Luke Ross, UEVR AFR, or REFramework AFR game detected";
     const bool active=!aer && state.connected && fresh && draft.afw_mode!=0 && r.afw_running && !r.afw_flat_scene;
     const char* activity=aer ? "Off (AER Frame Gen)" : draft.afw_mode==0 ? "Off" : active ? "Active" :
         state.connected&&fresh&&r.afw_flat_scene ? "2D scene (no stereo source)" : reconstruction_source(r)?"Waiting":"N/A";
@@ -1069,7 +1179,11 @@ bool neural(Panel& p) {
         notice(p,Tone::danger,"nvngx_dlssnr.dll is missing. OFXR cannot include this NVIDIA file. "
             "Put it in OFXR's ofxr folder or next to the game, then restart the tray and the game.");
     else if(draft.nr_enabled && !state.runtime.nr_running)
-        notice(p,Tone::idle,"Waiting for compatible DLSS frames and the Neural Rendering runtime");
+        notice(p,Tone::idle,draft.nr_inject_point==2
+            ? "Waiting for compatible OpenXR frames and the Neural Rendering runtime"
+            : "Waiting for DLSS SR (auto-falls back to Post-tonemap if no DLSS SR is detected)");
+    else if(state.runtime.nr_running && state.runtime.nr_post_tonemap_fallback)
+        notice(p,Tone::warn,"Neural Rendering active via Post-tonemap fallback (no DLSS SR detected — using synthetic flow / OpenXR depth)");
     else if(state.runtime.nr_running)
         notice(p,Tone::ok,"Neural Rendering active");
     group_title(p,"Strength");
@@ -1085,28 +1199,444 @@ bool neural(Panel& p) {
         changed=true;
     }
     ui.scale_editing|=ImGui::IsItemActive();
-    const float half=(ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x)*.5F,second=ImGui::GetCursorPosX()+half+ImGui::GetStyle().ItemSpacing.x;
-    changed|=toggle_box(p,"2x NR","2x NR",draft.nr_second_pass,kHelpSecondPass,half);
-    ImGui::SameLine(second);
-    changed|=toggle_box(p,"Before SR","Run before super resolution",draft.nr_before_sr,kHelpBeforeSr,half);
+    if(segmented(p,"Stage","Injection stage",draft.nr_inject_point,
+        {{"Before SR"},{"After SR"},{"Post-tonemap"}},
+        {"Injection stage","Before SR runs at render resolution before upscaling. After SR runs after upscaling in linear HDR. Post-tonemap runs on the finished OpenXR eye image (RenoDX/Cheeky-style contrast and colour punch, before frame generation)."})) {
+        draft.nr_before_sr = (draft.nr_inject_point == 0);
+        changed = true;
+    }
+    changed|=toggle_row(p,"Foveated NR","Foveated NR",draft.foveated_nr,
+        {"Foveated Neural Rendering","Runs DLSS NR only inside the foveal region (configured under Foveated) and feathers it seamlessly onto the periphery, cutting NR GPU cost by ~65-75% even when Foveated DLSS is off."});
+    if(draft.foveated_nr) {
+        const auto pos = ImGui::GetCursorScreenPos();
+        const float w = ImGui::GetContentRegionAvail().x;
+        const float btn_w = p.compact ? 104.F : std::round(110.F * p.scale);
+        const float row_h = p.m.control + 8.F;
+        ImGui::GetWindowDrawList()->AddRectFilled(pos, {pos.x + w, pos.y + row_h}, p.c.raised, kCardRadius);
+        char summary[96]{};
+        std::snprintf(summary, sizeof(summary), "Shared region: %s  %d%% x %d%%",
+            draft.foveated_mode == 1 ? "Dynamic" : "Fixed",
+            static_cast<int>(std::lround(draft.foveated_center_width * 100.F)),
+            static_cast<int>(std::lround(draft.foveated_center_height * 100.F)));
+        ImGui::SetCursorScreenPos({pos.x + 12.F, pos.y + (row_h - p.m.label) * .5F});
+        {
+            FaceScope scope(face_sans, p.m.label);
+            ImGui::TextDisabled("%s", summary);
+        }
+        ImGui::SetCursorScreenPos({pos.x + w - btn_w - 6.F, pos.y + 4.F});
+        if(ImGui::Button("Edit region##nr_edit_fovea", ImVec2(btn_w, p.m.control))) {
+            ui.section = 3;
+        }
+        ImGui::SetCursorScreenPos({pos.x, pos.y + row_h + p.m.gap});
+    } else if(draft.nr_enabled && (draft.nr_inject_point == 2 || state.runtime.nr_post_tonemap_fallback)) {
+        notice(p, Tone::warn, "Post-tonemap NR on the full eye image is GPU-heavy. Enable Foveated NR or lower Resolution to 50-70%.");
+        if(ImGui::Button("Enable Foveated NR##nr_quick_fov", ImVec2(p.compact ? 164.F : std::round(176.F * p.scale), p.m.control))) {
+            draft.foveated_nr = true;
+            changed = true;
+        }
+        ImGui::Dummy(ImVec2(0.F, p.m.gap * .5F));
+    }
+    changed|=toggle_row(p,"2x NR","2x NR",draft.nr_second_pass,kHelpSecondPass);
+    if(draft.nr_second_pass && disclosure(p,"Second pass options",draft.nr_second_pass_custom ? "Custom" : "Same as pass 1")) {
+        changed|=toggle_row(p,"Custom pass 2 settings","Independent settings for the second NR pass",draft.nr_second_pass_custom,
+            {"Custom pass 2 settings","Use an independent preset, style, intensity, structure, and tone on Pass 2 instead of repeating Pass 1."});
+        if(draft.nr_second_pass_custom) {
+            changed|=segmented(p,"Pass 2 preset","Pass 2 model preset",draft.nr_pass2_preset,{{"Default"},{"1"},{"2"},{"3"}},{});
+            changed|=segmented(p,"Pass 2 style","Pass 2 style",draft.nr_pass2_style,{{"Standard"},{"Natural"},{"Cinematic"}},{});
+            changed|=slider(p,"Pass 2 intensity","Pass 2 intensity",draft.nr_pass2_intensity,0,2,"%.2f",{});
+            changed|=slider(p,"Pass 2 structure","Pass 2 local structure",draft.nr_pass2_local_structure,0,2,"%.2f",{});
+            changed|=slider(p,"Pass 2 tone","Pass 2 local tone",draft.nr_pass2_local_tone,0,2,"%.2f",{});
+        }
+        disclosure_end();
+    }
+    changed|=segmented(p,"Compare","Compare",draft.nr_compare,{{"Off"},{"Side by side"},{"Wipe"}},
+        {"Compare","Side by side splits each eye 50/50 left/right in place (original vs NR) for stereo VR. Wipe lets you move the split line."});
+    if(draft.nr_compare!=0) {
+        changed|=toggle_row(p,"Swap sides","Swap sides",draft.nr_compare_swap,{});
+        if(draft.nr_compare==2)
+            changed|=slider(p,"Wipe position","Wipe position",draft.nr_compare_split,0,1,"%.2f",{});
+    }
+    if(draft.advanced_mode) {
+        changed|=segmented(p,"Inspect","Inspect",draft.nr_debug_view,{{"Off"},{"Model input"},{"Raw output"},{"Difference"}},{});
+    } else if(draft.nr_debug_view!=0) {
+        draft.nr_debug_view=0;
+        changed=true;
+    }
     if(disclosure(p,"Model options","")) {
         changed|=slider(p,"Local structure","Local structure",draft.nr_local_structure,0,2,"%.2f",{});
         changed|=slider(p,"Local tone","Local tone",draft.nr_local_tone,0,2,"%.2f",{});
+        changed|=slider(p,"Global tone","Global tone",draft.nr_global_tone,0,2,"%.2f",
+            {"Global tone","DLSSNR.GlobalToneStrength passed when creating the model."});
         changed|=slider(p,"Skin structure","Skin structure",draft.nr_skin_structure,-1,2,"%.2f",{});
         changed|=toggle_row(p,"Auto skin mask","Auto skin mask",draft.nr_auto_mask,{});
+        changed|=segmented(p,"HDR exposure","HDR proxy exposure mode",draft.nr_exposure_mode,
+            {{"Default"},{"Manual"},{"Auto (all)"}},
+            {"HDR exposure","Default uses auto-exposure on packed R11G11B10 HDR only. Manual uses Paper white directly. Auto (all) adapts exposure on all linear HDR formats including FP16 and lifts dark scenes."});
         changed|=slider(p,"Paper white","Paper white",draft.nr_white_point_scale,.25F,4,"%.2fx",{});
         changed|=slider(p,"Luminance limit","Luminance limit",draft.nr_max_ratio,1,8,"%.2fx",{});
         disclosure_end();
     }
-    if(disclosure(p,"Compare and inspect",draft.nr_compare||draft.nr_debug_view ? "On" : "Off")) {
-        changed|=segmented(p,"Compare","Compare",draft.nr_compare,{{"Off"},{"Side by side"},{"Wipe"}},{});
-        if(draft.nr_compare!=0) {
-            changed|=toggle_row(p,"Swap sides","Swap sides",draft.nr_compare_swap,{});
-            if(draft.nr_compare==1)
-                changed|=slider(p,"Compare zoom","Compare zoom",draft.nr_compare_zoom,1,2,"%.2fx",{});
-            else changed|=slider(p,"Wipe position","Wipe position",draft.nr_compare_split,0,1,"%.2f",{});
+    return changed;
+}
+
+bool foveated_section(Panel& p) {
+    auto& draft=p.ui.draft;
+    auto& ui=p.ui;
+    const auto& state=p.state;
+    const auto& rt=state.runtime;
+    bool changed=false;
+    const float right=right_edge();
+    title(p,"Foveated");
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(right-kSwitchWidth);
+    bool any_foveated = draft.foveated_enabled || draft.foveated_nr || draft.foveated_synthesis;
+    if(switch_control(p,"Enable Foveated",any_foveated,
+        {"Foveated","Turns all three foveated features (DLSS, Neural Rendering, and Hybrid / OSR) on or off in one click. You can still customize each feature individually below."})) {
+        draft.foveated_enabled = any_foveated;
+        draft.foveated_nr = any_foveated;
+        draft.foveated_synthesis = any_foveated;
+        changed = true;
+    }
+    group_title(p,"Active for");
+    changed|=toggle_row(p,"Foveated DLSS","Enable Foveated DLSS",draft.foveated_enabled,
+        {"Foveated DLSS","Splits D3D12, D3D11, and Vulkan DLSS Super Resolution into a high-quality center box and a lower-cost periphery pass. Runs in the companion XR_APILAYER_OFXR_foveated layer; off by default."});
+    changed|=toggle_row(p,"Neural Rendering (DLSS NR)","Foveated NR",draft.foveated_nr,
+        {"Foveated Neural Rendering","Runs DLSS NR only inside the foveal region and feathers it seamlessly onto the periphery (even when Foveated DLSS is off), cutting NR GPU cost by ~65-75%."});
+    changed|=toggle_row(p,"Hybrid depth search & OSR warp","Foveated Hybrid / OSR warp",draft.foveated_synthesis,
+        {"Hybrid depth search & OSR warp","Focuses Hybrid's Thin object fix (depth search) and high-detail OSR warp/hole fill on the foveal region while using fast peripheral shading outside it (even when Foveated DLSS is off)."});
+
+    if(!draft.foveated_enabled && (draft.foveated_nr || draft.foveated_synthesis)) {
+        const bool nr_fov_active = draft.nr_enabled && draft.foveated_nr;
+        const bool synth_fov_active = draft.foveated_synthesis &&
+            ((draft.enabled && draft.frame_generation == 3) || (draft.afw_mode != 0 && draft.luke_osr == 2));
+        if(nr_fov_active && synth_fov_active)
+            notice(p, Tone::ok, "Foveated DLSS is off; the tracking and region settings below are active for Neural Rendering and Hybrid / OSR.");
+        else if(nr_fov_active)
+            notice(p, Tone::ok, "Foveated DLSS is off; the tracking and region settings below are active for Foveated Neural Rendering.");
+        else if(synth_fov_active)
+            notice(p, Tone::ok, "Foveated DLSS is off; the tracking and region settings below are active for Hybrid / OSR.");
+        else
+            notice(p, Tone::idle, "Foveated DLSS is off; the tracking and region settings below will apply once the selected feature is enabled.");
+    }
+
+    if(draft.foveated_enabled) {
+        if(!state.connected)
+            notice(p,Tone::idle,"Waiting for an OpenXR game with DLSS Super Resolution or Ray Reconstruction (D3D12 / D3D11 / Vulkan)");
+        else if(!rt.foveated_layer_loaded)
+            notice(p,Tone::warn,"Foveated companion layer is not loaded in this game. Restart the game while OFXR is armed (or disable/re-enable OFXR in the tray if it persists).");
+        else if(rt.foveated_fallback)
+            notice(p,Tone::warn,rt.foveated_message[0] ? rt.foveated_message : "Foveated DLSS fell back to the game's original DLSS.");
+        else if(rt.foveated_active) {
+            char line[192]{};
+            if(rt.foveated_eye_width && rt.foveated_center_width_px) {
+                if(draft.foveated_periphery_preset==0)
+                    std::snprintf(line,sizeof(line),"Active: %ux%u eye  |  Center %ux%u (%s)  |  Periphery Bilinear",
+                        rt.foveated_eye_width,rt.foveated_eye_height,
+                        rt.foveated_center_width_px,rt.foveated_center_height_px,
+                        xrfg::foveated::center_preset_short_name(draft.foveated_center_preset));
+                else
+                    std::snprintf(line,sizeof(line),"Active: %ux%u eye  |  Center %ux%u (%s)  |  Periphery %ux%u (%s)",
+                        rt.foveated_eye_width,rt.foveated_eye_height,
+                        rt.foveated_center_width_px,rt.foveated_center_height_px,
+                        xrfg::foveated::center_preset_short_name(draft.foveated_center_preset),
+                        rt.foveated_periph_width_px,rt.foveated_periph_height_px,
+                        xrfg::foveated::periphery_preset_short_name(draft.foveated_periphery_preset));
+                notice(p,Tone::ok,line);
+            } else {
+                notice(p,Tone::ok,"Foveated DLSS active");
+            }
+        } else {
+            notice(p,Tone::idle,rt.foveated_message[0] ? rt.foveated_message : "Waiting for a DLSS Super Resolution frame");
         }
-        changed|=segmented(p,"Inspect","Inspect",draft.nr_debug_view,{{"Off"},{"Model input"},{"Raw output"},{"Difference"}},{});
+        if(state.connected && rt.foveated_driver_override)
+            notice(p,Tone::warn,"An NVIDIA driver / App DLSS preset override is active for this game and may override Center / Periphery preset hints.");
+    }
+
+    group_title(p,"Shared region & tracking");
+    int mode=draft.foveated_mode;
+    if(segmented(p,"Tracking","Foveated mode",mode,{
+            {"Fixed",false,{"Fixed foveated","Centers the high-quality box on each eye's optical center plus your X/Y offsets."}},
+            {"Dynamic",false,{"Dynamic eye tracking","Tracks your live eye gaze via OpenXR XR_EXT_eye_gaze_interaction, with automatic blink hold and fallback to Fixed center if tracking is unavailable."}}},
+        {"Tracking mode","Fixed anchors the foveal box to the optical center. Dynamic follows your live eye gaze via XR_EXT_eye_gaze_interaction."})) {
+        draft.foveated_mode=mode;
+        changed=true;
+    }
+    if(draft.foveated_mode==1) {
+        if(!state.connected)
+            notice(p,Tone::idle,"Dynamic eye tracking uses XR_EXT_eye_gaze_interaction when a headset with eye tracking is connected.");
+        else if(!rt.foveated_layer_loaded)
+            notice(p,Tone::warn,"Foveated companion layer is not loaded. Restart the game while OFXR is armed for Dynamic eye tracking (or disable/re-enable OFXR in the tray).");
+        else if(!rt.foveated_eye_tracking_supported)
+            notice(p,Tone::warn,"Eye tracking (XR_EXT_eye_gaze_interaction) is not advertised by this headset/OpenXR runtime — holding Fixed center.");
+        else if(rt.foveated_eye_tracking_active)
+            notice(p,Tone::ok,"Eye tracking active (XR_EXT_eye_gaze_interaction) — foveal box follows your gaze.");
+        else
+            notice(p,Tone::idle,"Eye tracking supported — waiting for gaze lock (holding Fixed center).");
+
+        int smooth_pct=static_cast<int>(std::lround(draft.foveated_gaze_smoothing*100.F));
+        if(slider_int(p,"Gaze smoothing","Gaze smoothing",smooth_pct,0,90,"%d%%",
+            {"Gaze smoothing","Filters small eye-tracker jitter during fixation while keeping fast saccades near-instant. 35% is a good starting point; 0% is raw unfiltered gaze."})) {
+            draft.foveated_gaze_smoothing=smooth_pct/100.F;
+            changed=true;
+        }
+        ui.scale_editing|=ImGui::IsItemActive();
+    }
+
+    group_title(p,"Foveal region");
+    // Compact visual preview of the foveal box inside a single eye frame.
+    // In Dynamic mode with live eye tracking, the preview box & crosshair follow your gaze!
+    {
+        const float avail=ImGui::GetContentRegionAvail().x;
+        const float preview_w=std::min(avail,p.compact?170.F:156.F);
+        const float preview_h=std::round(preview_w*0.72F);
+        const ImVec2 pos=ImGui::GetCursorScreenPos();
+        const float x0=pos.x+(avail-preview_w)*.5F;
+        const ImVec2 eye_min{x0,pos.y+2.F},eye_max{x0+preview_w,pos.y+2.F+preview_h};
+        auto* list=ImGui::GetWindowDrawList();
+        list->AddRectFilled(eye_min,eye_max,p.c.raised,kCardRadius);
+        list->AddRect(eye_min,eye_max,p.c.line,kCardRadius,0,p.m.border);
+        const float bw=std::clamp(draft.foveated_center_width,.20F,.90F);
+        const float bh=std::clamp(draft.foveated_center_height,.20F,.90F);
+        const bool live_gaze = state.connected && draft.foveated_mode == 1 && rt.foveated_eye_tracking_active;
+        const float raw_cu = live_gaze ? rt.foveated_gaze_u : (.5F + draft.foveated_offset_x);
+        const float raw_cv = live_gaze ? rt.foveated_gaze_v : (.5F + draft.foveated_offset_y);
+        const float cu=std::clamp(raw_cu,bw*.5F,1.F-bw*.5F);
+        const float cv=std::clamp(raw_cv,bh*.5F,1.F-bh*.5F);
+        const float guard=std::clamp(draft.foveated_history_guard,0.F,.15F);
+        const float ew=std::min(1.F,bw+2.F*guard),eh=std::min(1.F,bh+2.F*guard);
+        const ImVec2 guard_min{eye_min.x+std::max(0.F,cu-ew*.5F)*preview_w,eye_min.y+std::max(0.F,cv-eh*.5F)*preview_h};
+        const ImVec2 guard_max{eye_min.x+std::min(1.F,cu+ew*.5F)*preview_w,eye_min.y+std::min(1.F,cv+eh*.5F)*preview_h};
+        if(guard>0.005F)dashed_rect(list,guard_min,guard_max,p.c.muted,1.F);
+        const ImVec2 box_min{eye_min.x+(cu-bw*.5F)*preview_w,eye_min.y+(cv-bh*.5F)*preview_h};
+        const ImVec2 box_max{eye_min.x+(cu+bw*.5F)*preview_w,eye_min.y+(cv+bh*.5F)*preview_h};
+        const ImU32 box_col = live_gaze ? p.c.ok : p.c.accent;
+        const ImU32 box_fill = live_gaze ? rgb(0x10332b) : p.c.accent_soft;
+        const ImVec2 center{eye_min.x+cu*preview_w,eye_min.y+cv*preview_h};
+        if(draft.foveated_elliptical_mask) {
+            constexpr int kSegs = 32;
+            ImVec2 pts[kSegs];
+            const float rx = bw * .5F * preview_w;
+            const float ry = bh * .5F * preview_h;
+            for(int i=0;i<kSegs;++i) {
+                const float a = static_cast<float>(i) * (6.2831853F / static_cast<float>(kSegs));
+                pts[i] = {center.x + std::cos(a) * rx, center.y + std::sin(a) * ry};
+            }
+            list->AddConvexPolyFilled(pts, kSegs, box_fill);
+            list->AddPolyline(pts, kSegs, box_col, ImDrawFlags_Closed, p.m.border);
+        } else {
+            list->AddRectFilled(box_min,box_max,box_fill,2.F);
+            list->AddRect(box_min,box_max,box_col,2.F,0,p.m.border);
+        }
+        list->AddCircleFilled(center,live_gaze?3.2F:2.5F,box_col);
+        ImGui::Dummy(ImVec2(avail,preview_h+6.F));
+        label_help(p,{"Foveal box preview",live_gaze
+            ? "Solid green box: live eye-tracked center region. Dashed box: evaluated region including the history guard margin."
+            : "Solid box: visible center region. Dashed box: evaluated region including the history guard margin."},eye_min,eye_max);
+    }
+
+    changed|=toggle_row(p,"Show box outline","Show foveated box",draft.foveated_debug_box,
+        {"Show box outline","Draws a thin cyan border around the foveal region in the headset to help tune size, position, and mask shape."});
+
+    int size_preset = xrfg::foveated::match_box_size_preset(draft.foveated_center_width, draft.foveated_center_height);
+    if(segmented(p,"Size preset","Center box size preset",size_preset,{
+            {"Tight (32%)",false,{"Tight (32%)","32% × 32% foveal region (~10% eye pixels). Ideal for Dynamic eye tracking to maximize GPU savings."}},
+            {"Balanced (45%)",false,{"Balanced (45%)","45% × 45% foveal region (~20% eye pixels). Default sweet spot for Fixed foveated rendering."}},
+            {"Wide (60%)",false,{"Wide (60%)","60% × 60% foveal region (~36% eye pixels). Generous sweet spot for wide-FOV Fixed mode."}}},
+        {"Size preset",draft.foveated_mode==1
+            ? "One-click center size presets. Tight (32%) is recommended for Dynamic eye tracking."
+            : "One-click center size presets. Drag Width or Height below for custom aspect ratios."})) {
+        const float frac = xrfg::foveated::box_size_preset_fraction(size_preset);
+        draft.foveated_center_width = frac;
+        draft.foveated_center_height = frac;
+        changed = true;
+    }
+
+    int width_pct=static_cast<int>(std::lround(draft.foveated_center_width*100.F));
+    if(slider_int(p,"Width","Center width",width_pct,20,90,"%d%%",{"Center width","Horizontal size of the high-quality foveal box as a share of eye width."})) {
+        draft.foveated_center_width=width_pct/100.F;
+        changed=true;
+    }
+    ui.scale_editing|=ImGui::IsItemActive();
+
+    int height_pct=static_cast<int>(std::lround(draft.foveated_center_height*100.F));
+    if(slider_int(p,"Height","Center height",height_pct,20,90,"%d%%",{"Center height","Vertical size of the high-quality foveal box as a share of eye height."})) {
+        draft.foveated_center_height=height_pct/100.F;
+        changed=true;
+    }
+    ui.scale_editing|=ImGui::IsItemActive();
+
+    int off_x_pct=static_cast<int>(std::lround(draft.foveated_offset_x*100.F));
+    if(slider_int(p,draft.foveated_mode==1 ? "Gaze calibration X" : "Horizontal offset","Horizontal offset",off_x_pct,-25,25,"%+d%%",
+        {draft.foveated_mode==1 ? "Gaze calibration X" : "Horizontal offset",
+         draft.foveated_mode==1
+             ? "Fine horizontal calibration nudge applied on top of tracked eye gaze."
+             : "Shifts the center box inward/outward relative to each eye's optical center (automatically mirrored between left and right eyes)."})) {
+        draft.foveated_offset_x=off_x_pct/100.F;
+        changed=true;
+    }
+    ui.scale_editing|=ImGui::IsItemActive();
+
+    int off_y_pct=static_cast<int>(std::lround(draft.foveated_offset_y*100.F));
+    if(slider_int(p,draft.foveated_mode==1 ? "Gaze calibration Y" : "Vertical offset","Vertical offset",off_y_pct,-25,25,"%+d%%",
+        {draft.foveated_mode==1 ? "Gaze calibration Y" : "Vertical offset",
+         draft.foveated_mode==1
+             ? "Fine vertical calibration nudge applied on top of tracked eye gaze (negative = up, positive = down)."
+             : "Shifts the center box up (negative) or down (positive) relative to the optical center."})) {
+        draft.foveated_offset_y=off_y_pct/100.F;
+        changed=true;
+    }
+    ui.scale_editing|=ImGui::IsItemActive();
+
+    int mask_shape=draft.foveated_elliptical_mask ? 1 : 0;
+    if(segmented(p,"Mask shape","Mask shape",mask_shape,{
+            {"Rectangle",false,{"Rectangular mask","Full rectangular foveal region with feathered edges. Keeps crisp corner coverage."}},
+            {"Ellipse",false,{"Elliptical mask","Lens-shaped elliptical blend mask that rounds off box corners to soften transitions in VR optics."}}},
+        {"Mask shape","Choose between a full rectangular foveal box or a lens-shaped elliptical feathered mask."})) {
+        draft.foveated_elliptical_mask=(mask_shape==1);
+        changed=true;
+    }
+
+    int trans_pct=static_cast<int>(std::lround(draft.foveated_transition*100.F));
+    if(slider_int(p,"Edge blend","Edge blend",trans_pct,2,25,"%d%%",{"Edge blend","Soft transition width at the foveal border to hide the seam against the periphery."})) {
+        draft.foveated_transition=trans_pct/100.F;
+        changed=true;
+    }
+    ui.scale_editing|=ImGui::IsItemActive();
+
+    changed|=toggle_row(p,"Use OpenXR optical center","Use optical center",draft.foveated_use_optical_center,
+        {"Use OpenXR optical center","Centers the foveal box on each eye's asymmetric OpenXR FOV projection center instead of geometric 50%/50%."});
+    changed|=toggle_row(p,"Swap eyes","Swap eyes",draft.foveated_swap_eyes,
+        {"Swap left/right eyes","Flips left and right eye optical center, gaze, and offset mapping for Foveated DLSS, Foveated NR, and Foveated Synthesis in games that render right eye first or invert AFR phase."});
+
+    group_title(p,"DLSS Super Resolution");
+    // Standout Live Gain Card (real GPU timestamp timing when active; instant workload estimate while tuning).
+    {
+        const auto& tm = rt.telemetry;
+        const float fallback_frame_ms = (state.connected && tm.rates_valid && tm.game_fps > 1.0F)
+            ? (1000.0F / tm.game_fps) : 0.0F;
+        const auto gain = xrfg::foveated::compute_foveated_gain(
+            state.connected && draft.foveated_enabled && rt.foveated_active && rt.foveated_gpu_timing_valid,
+            rt.foveated_baseline_ms, rt.foveated_dlss_ms, rt.foveated_passes_per_frame,
+            rt.foveated_eval_interval_ms, fallback_frame_ms,
+            draft.foveated_center_width, draft.foveated_center_height, draft.foveated_history_guard,
+            draft.foveated_center_preset, draft.foveated_periphery_preset, draft.foveated_periphery_scale);
+        const bool positive = gain.dlss_reduction_pct >= 0.0F;
+        const bool cnn_upgrade = gain.transformer_upgrade_over_cnn;
+        const bool live_measured = gain.gpu_measured;
+        const float card_w = ImGui::GetContentRegionAvail().x;
+        const float card_h = p.compact ? 74.F : std::round(68.F * p.scale);
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        auto* list = ImGui::GetWindowDrawList();
+        const ImU32 fill = live_measured
+            ? (positive ? rgb(0x10332b) : (cnn_upgrade ? p.c.accent_soft : p.c.warn_soft))
+            : (draft.foveated_enabled ? p.c.accent_soft : p.c.raised);
+        const ImU32 edge = live_measured
+            ? (positive ? p.c.ok : (cnn_upgrade ? p.c.accent : p.c.warn))
+            : (draft.foveated_enabled ? p.c.accent : p.c.line);
+        const ImU32 hero_col = live_measured
+            ? (positive ? p.c.ok : (cnn_upgrade ? p.c.accent : p.c.warn))
+            : (positive ? p.c.accent : p.c.warn);
+        list->AddRectFilled(pos, {pos.x + card_w, pos.y + card_h}, fill, kCardRadius);
+        list->AddRect(pos, {pos.x + card_w, pos.y + card_h}, edge, kCardRadius, 0, p.m.border * 1.5F);
+
+        char hero[48]{}, sub1[112]{}, sub2[112]{};
+        if (live_measured && cnn_upgrade) {
+            std::snprintf(hero, sizeof(hero), "DLSS %s",
+                xrfg::foveated::center_preset_short_name(draft.foveated_center_preset));
+            std::snprintf(sub1, sizeof(sub1), "Transformer center (%+.2f ms vs CNN baseline)",
+                -gain.saved_ms_per_frame);
+            std::snprintf(sub2, sizeof(sub2), "Measured %.2f ms vs %.2f ms  |  Lower-cost Transformer upgrade",
+                gain.dlss_foveated_ms, gain.dlss_baseline_ms);
+        } else if (live_measured && gain.fps_gain_valid) {
+            std::snprintf(hero, sizeof(hero), "%+d%% FPS", static_cast<int>(std::lround(gain.est_fps_gain_pct)));
+            std::snprintf(sub1, sizeof(sub1), "DLSS GPU time: %.2f ms vs %.2f ms (%s%d%%)",
+                gain.dlss_foveated_ms, gain.dlss_baseline_ms,
+                gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))));
+            std::snprintf(sub2, sizeof(sub2), "Measured GPU headroom: %+.2f ms / frame saved", gain.saved_ms_per_frame);
+        } else if (live_measured) {
+            std::snprintf(hero, sizeof(hero), "%s%d%% DLSS",
+                gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))));
+            std::snprintf(sub1, sizeof(sub1), "Measured DLSS GPU time: %.2f ms vs %.2f ms baseline",
+                gain.dlss_foveated_ms, gain.dlss_baseline_ms);
+            std::snprintf(sub2, sizeof(sub2), "Estimated %+.2f ms / frame saved", gain.saved_ms_per_frame);
+        } else {
+            std::snprintf(hero, sizeof(hero), "%s%d%% DLSS",
+                gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))));
+            std::snprintf(sub1, sizeof(sub1), "Estimated DLSS workload reduction (updates live with sliders)");
+            std::snprintf(sub2, sizeof(sub2), draft.foveated_enabled
+                ? "Real GPU ms & FPS gain appear automatically once DLSS frames are timed"
+                : "Enable Foveated DLSS in-game to measure real GPU ms & FPS gain");
+        }
+
+        const float pad_x = 14.F * p.scale;
+        const float hero_size = p.m.value * 1.25F;
+        {
+            FaceScope mono(face_mono, hero_size);
+            const auto sz = ImGui::CalcTextSize(hero);
+            list->AddText({pos.x + pad_x, pos.y + (card_h - sz.y) * .5F}, hero_col, hero);
+            const float text_x = pos.x + pad_x + sz.x + 16.F * p.scale;
+            const float line_h = p.m.label * 1.35F;
+            const float top_y = pos.y + (card_h - line_h * 2.F) * .5F;
+            {
+                FaceScope semi(face_semibold, p.m.label);
+                list->AddText({text_x, top_y}, p.c.ink, sub1);
+            }
+            {
+                FaceScope reg(face_sans, p.m.label);
+                list->AddText({text_x, top_y + line_h}, p.c.muted, sub2);
+            }
+        }
+        ImGui::Dummy(ImVec2(card_w, card_h + 4.F));
+        label_help(p, {"Foveated DLSS Gain",
+            "Measures real GPU timestamps of the full baseline DLSS pass vs the foveated split-pass (pack + center + periphery + composite), and estimates the resulting FPS gain from current frame time."},
+            pos, {pos.x + card_w, pos.y + card_h});
+    }
+    changed|=segmented(p,"Center preset","Center DLSS preset",draft.foveated_center_preset,{
+            {"Game"},{"E"},{"F"},{"J"},{"K"},{"L"},{"M"}},
+        {"Center DLSS preset","DLSS Super Resolution preset for the foveal center box. K / J / M / L are Transformer presets; E / F are faster CNN presets."});
+
+    int periph_mode=draft.foveated_periphery_preset==0 ? 0 : 1;
+    if(segmented(p,"Periphery","Periphery mode",periph_mode,{
+            {"Off (Bilinear)",false,{"Bilinear periphery","Skips DLSS in the periphery and bilinearly upscales input color directly. Maximum GPU savings."}},
+            {"DLSS",false,{"DLSS periphery","Runs a separate periphery DLSS pass with its own preset and optional lower resolution."}}},
+        {"Periphery mode","Choose between zero-cost bilinear periphery upscaling or a dedicated periphery DLSS pass."})) {
+        draft.foveated_periphery_preset=periph_mode==0 ? 0 : 2; // default CNN E when turning DLSS periphery on
+        changed=true;
+    }
+
+    if(draft.foveated_periphery_preset>0) {
+        int periph_preset=draft.foveated_periphery_preset-1;
+        if(segmented(p,"Periphery preset","Periphery DLSS preset",periph_preset,{
+                {"Game"},{"E"},{"F"},{"J"},{"K"},{"L"},{"M"}},
+            {"Periphery DLSS preset","DLSS Super Resolution preset for the outer periphery pass. CNN E or F gives high savings with clean motion stability."})) {
+            draft.foveated_periphery_preset=periph_preset+1;
+            changed=true;
+        }
+        int pscale_idx=draft.foveated_periphery_scale<=29 ? 0 :
+                       draft.foveated_periphery_scale<=41 ? 1 :
+                       draft.foveated_periphery_scale<=58 ? 2 :
+                       draft.foveated_periphery_scale<=71 ? 3 :
+                       draft.foveated_periphery_scale<=87 ? 4 : 5;
+        constexpr int kPeripheryScales[]{25,33,50,67,75,100};
+        if(segmented(p,"Periphery scale","Periphery scale",pscale_idx,{
+                {"25%"},{"33%"},{"50%"},{"67%"},{"75%"},{"100%"}},
+            {"Periphery resolution scale","Downscales the periphery DLSS pass before compositing. 25% runs periphery DLSS at ~6% pixel count (maximum savings), 33% at ~11%, 50% at 25%, 67% at ~45%."})) {
+            draft.foveated_periphery_scale=kPeripheryScales[pscale_idx];
+            changed=true;
+        }
+    }
+
+    if(draft.advanced_mode && disclosure(p,"Advanced",draft.foveated_history_guard>0.001F ? "Guard on" : "Guard off")) {
+        int guard_pct=static_cast<int>(std::lround(draft.foveated_history_guard*100.F));
+        if(slider_int(p,"History guard","History guard",guard_pct,0,15,"%d%%",
+            {"History guard margin","Evaluates the center DLSS crop slightly larger than the displayed box to absorb leading-edge temporal disocclusion during head turns."})) {
+            draft.foveated_history_guard=guard_pct/100.F;
+            changed=true;
+        }
+        ui.scale_editing|=ImGui::IsItemActive();
         disclosure_end();
     }
     return changed;
@@ -1169,6 +1699,8 @@ bool overlay(Panel& p) {
         hover_help(p,kHelpCounter);
     }
     ImGui::PopID();
+    group_title(p,"Mouse");
+    changed|=toggle_row(p,"Confine mouse to game window","Confine mouse to game window",draft.confine_cursor,kHelpConfineCursor);
     if(draft.advanced_mode && disclosure(p,"Experimental","")) {
         changed|=toggle_row(p,"Reduce black bars during headset rotation","R19 synthetic camera (experimental)",draft.r19_camera,{"Reduce black bars","Experimental. Reduces black bars during headset rotation."});
         disclosure_end();
@@ -1360,8 +1892,17 @@ bool suite(Panel& p,const char* name,const char* id,std::size_t count,bool disab
     ImGui::BeginGroup();
     ImGui::TextUnformatted(name);
     {
-        const int minutes=std::max(1,int(std::ceil(double(count)*double(kBenchmarkDurationMs)/60000.0)));
-        char detail[64];std::snprintf(detail,sizeof(detail),"Up to %zu tests, about %d min",count,minutes);
+        char detail[64];
+        if(!count) {
+            std::snprintf(detail,sizeof(detail),"No routes selected");
+        } else {
+            const int seconds=int(count*(kBenchmarkDurationMs/1000));
+            if(seconds<60)std::snprintf(detail,sizeof(detail),"Up to %zu tests, about %d s",count,seconds);
+            else {
+                const int minutes=std::max(1,int(std::ceil(double(seconds)/60.0)));
+                std::snprintf(detail,sizeof(detail),"Up to %zu tests, about %d min",count,minutes);
+            }
+        }
         FaceScope scope(face_sans,p.m.label);
         ImGui::TextDisabled("%s",detail);
     }
@@ -1369,18 +1910,107 @@ bool suite(Panel& p,const char* name,const char* id,std::size_t count,bool disab
     ImGui::PopStyleVar();
     label_help(p,kHelpSuite,position,{position.x+width-button,position.y+height});
     ImGui::SetCursorScreenPos({position.x+width-button-8,position.y+8});
-    ImGui::BeginDisabled(disabled);
-    if(disabled) {
+    const bool off=disabled || !count;
+    ImGui::BeginDisabled(off);
+    if(off) {
         ImGui::PushStyleColor(ImGuiCol_Button,IM_COL32_BLACK_TRANS);
         ImGui::PushStyleColor(ImGuiCol_Text,p.c.muted);
     }
     const bool run=ImGui::Button(id,ImVec2(button,p.m.control));
-    if(disabled)ImGui::PopStyleColor(2);
+    if(off)ImGui::PopStyleColor(2);
     ImGui::EndDisabled();
     hover_help(p,kHelpSuite);
     ImGui::SetCursorScreenPos({position.x,position.y+height});
     ImGui::Dummy(ImVec2(0,0));
     return run;
+}
+
+bool check_rife_installed_cached(SettingsWidgetState& ui) {
+    if(!ui.bench_rife_checked) {
+        ui.bench_rife_checked=true;
+        try {
+            wchar_t override_path[32768]{};
+            GetPrivateProfileStringW(L"tray",L"rife_runtime_dir",L"",override_path,32768,
+                global_configuration_path().c_str());
+            const auto root=*override_path ? std::filesystem::path(override_path) : xrfg::managed_rife_runtime();
+            ui.bench_rife_installed=!xrfg::available_rife_models(root).empty();
+        } catch(...) { ui.bench_rife_installed=false; }
+    }
+    return ui.bench_rife_installed;
+}
+
+void benchmark_results_table(Panel& p,bool active) {
+    const auto results=benchmark_results();
+    if(!results.count)return;
+    group_title(p,"Results");
+    if(!p.ui.bench_apply_status.empty())reason(p,p.ui.bench_apply_status.c_str());
+    constexpr ImGuiTableFlags flags=ImGuiTableFlags_RowBg|ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_SizingStretchProp;
+    if(!ImGui::BeginTable("##BenchmarkResultsTable",5,flags))return;
+    ImGui::TableSetupColumn("Route",ImGuiTableColumnFlags_WidthStretch,2.6F);
+    ImGui::TableSetupColumn("FPS",ImGuiTableColumnFlags_WidthStretch,1.3F);
+    ImGui::TableSetupColumn("Latency",ImGuiTableColumnFlags_WidthStretch,1.0F);
+    ImGui::TableSetupColumn("VRAM",ImGuiTableColumnFlags_WidthStretch,0.9F);
+    ImGui::TableSetupColumn("Status / Action",ImGuiTableColumnFlags_WidthStretch,1.6F);
+    ImGui::TableHeadersRow();
+    for(std::uint32_t i=0;i<results.count && i<kMaxBenchmarkResults;++i) {
+        const auto& e=results.entries[i];
+        ImGui::TableNextRow();
+        ImGui::PushID(int(i));
+        ImGui::TableSetColumnIndex(0);
+        if(e.winner) {
+            ImGui::PushStyleColor(ImGuiCol_Text,p.c.ok);
+            ImGui::TextUnformatted(e.label);
+            ImGui::PopStyleColor();
+        } else if(!e.valid) {
+            ImGui::TextDisabled("%s",e.label);
+        } else {
+            ImGui::TextUnformatted(e.label);
+        }
+
+        ImGui::TableSetColumnIndex(1);
+        if(e.valid) {
+            char buf[48];
+            std::snprintf(buf,sizeof(buf),"%.1f (%.0f-%.0f)%s",e.fps_mean,e.fps_min,e.fps_max,e.estimated?"*":"");
+            ImGui::TextUnformatted(buf);
+        } else ImGui::TextDisabled("N/A");
+
+        ImGui::TableSetColumnIndex(2);
+        if(e.valid) {
+            char buf[40];
+            if(e.cadence_valid && e.jitter_ms>=0)
+                std::snprintf(buf,sizeof(buf),"%.1f ms (±%.1f)",e.latency_ms,e.jitter_ms);
+            else
+                std::snprintf(buf,sizeof(buf),"%.1f ms",e.latency_ms);
+            ImGui::TextUnformatted(buf);
+        } else ImGui::TextDisabled("N/A");
+
+        ImGui::TableSetColumnIndex(3);
+        if(e.vram_mib>0) {
+            char buf[24];
+            if(e.vram_mib>=1024.0)std::snprintf(buf,sizeof(buf),"%.2f GiB",e.vram_mib/1024.0);
+            else std::snprintf(buf,sizeof(buf),"%.0f MiB",e.vram_mib);
+            ImGui::TextUnformatted(buf);
+        } else ImGui::TextDisabled("N/A");
+
+        ImGui::TableSetColumnIndex(4);
+        if(e.valid) {
+            ImGui::BeginDisabled(active);
+            const char* btn=e.winner ? "Best / Apply" : "Apply";
+            if(ImGui::SmallButton(btn)) {
+                if(apply_benchmark_result(i)) {
+                    p.ui.bench_apply_status=std::string("Applied: ")+e.label;
+                    synchronize_settings_widgets(p.ui,snapshot());
+                } else {
+                    p.ui.bench_apply_status="Could not apply selected configuration.";
+                }
+            }
+            ImGui::EndDisabled();
+        } else {
+            ImGui::TextDisabled("%s",e.status[0] ? e.status : "incomplete");
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndTable();
 }
 
 bool tests(Panel& p) {
@@ -1389,19 +2019,22 @@ bool tests(Panel& p) {
     auto& draft=ui.draft;
     const auto& state=p.state;
     bool changed=false;
-    title(p,"Tests");
-    const bool permitted=benchmark_enabled();
     const bool active=benchmark_active(state.benchmark);
-    if(!permitted)notice(p,Tone::warn,"Benchmarks disabled. Enable benchmarks in the tray to enable sampling and these buttons.");
-    else if(!state.connected)notice(p,Tone::idle,"Start a game to run tests.");
+    title(p,"Tests");
+    if(!state.connected)notice(p,Tone::idle,"Start a game to run tests.");
+
     if(active) {
         const auto& b=state.benchmark;
         const auto remaining=b.started_ms && GetTickCount64()>=b.started_ms
-            ? std::max(0.0,double(benchmark_duration_ms(state.runtime.pacing_mode==kIndependentPacingMode))/1000.0-double(GetTickCount64()-b.started_ms)/1000.0)
-            : double(benchmark_duration_ms(state.runtime.pacing_mode==kIndependentPacingMode))/1000.0;
-        char line[192];
-        std::snprintf(line,sizeof(line),"%u / %u: %s (%s, %.1f s)",b.index+1,b.count,b.label,
-            b.phase==BenchmarkPhase::applying ? "applying" : "running",remaining);
+            ? std::max(0.0,double(kBenchmarkDurationMs)/1000.0-double(GetTickCount64()-b.started_ms)/1000.0)
+            : double(kBenchmarkDurationMs)/1000.0;
+        char line[224];
+        if(b.skipped)
+            std::snprintf(line,sizeof(line),"%u / %u: %s (%s, %.1f s | %u skipped)",b.index+1,b.count,b.label,
+                b.phase==BenchmarkPhase::applying ? "applying" : "running",remaining,b.skipped);
+        else
+            std::snprintf(line,sizeof(line),"%u / %u: %s (%s, %.1f s)",b.index+1,b.count,b.label,
+                b.phase==BenchmarkPhase::applying ? "applying" : "running",remaining);
         ImGui::TextUnformatted(line);
         const auto position=ImGui::GetCursorScreenPos();
         const float width=ImGui::GetContentRegionAvail().x,share=b.count ? float(b.index+1)/float(b.count) : 0;
@@ -1413,36 +2046,132 @@ bool tests(Panel& p) {
     }
     if(state.benchmark.message[0])reason(p,state.benchmark.message);
     if(state.benchmark.csv_path[0]) reason(p,(std::string("CSV: ")+state.benchmark.csv_path).c_str());
-    const bool modern=pacing_comparison_runtime(state.runtime);
+
+    const auto vendor=xrfg::settings_gpu_vendor(state);
+    const bool radeon=xrfg::radeon_gpu(vendor);
     const bool independent=draft.independent_pacing;
-    const bool aer=independent && draft.ofr_enabled;
+    const bool has_osr=state.connected && reconstruction_source(state.runtime);
+    const bool uevr_osr=state.connected && state.runtime.uevr_osr;
+    const bool dlss_detected=state.connected && state.runtime.upscaler_evaluations>0 &&
+        state.runtime.upscaler_motion && state.runtime.upscaler_depth;
+    const bool rife_installed=check_rife_installed_cached(ui) || (state.connected && state.runtime.rife_execution_active);
     const bool route_pending=state.connected && ((state.runtime.pacing_mode==kIndependentPacingMode)!=independent);
+
+    if(!ui.bench_mode_manual) {
+        const bool want_aer=(has_osr || draft.ofr_enabled);
+        ui.bench_options.mode=want_aer ? BenchmarkMode::aer : BenchmarkMode::stereo;
+        if(!ui.bench_mode_initialized) {
+            ui.bench_mode_initialized=true;
+            ui.bench_options.include_osr=has_osr;
+        }
+    }
+
     if(route_pending)notice(p,Tone::warn,"Restart the game to apply the selected delivery route before running tests.");
-    if(draft.ofr_enabled && !independent)notice(p,Tone::idle,"Turn AER framegen off before running the ordinary benchmark suites.");
     if(!independent)notice(p,Tone::idle,"Benchmarks require Independent pacing. Select it and restart the game.");
-    if(aer)notice(p,Tone::idle,"Without vectors and Complete retain AER 2X/4X. Luke Ross also tests OSR with reconstruction enabled.");
-    const bool locked=active||!permitted||!state.connected||!independent||(draft.ofr_enabled && !independent)||route_pending||state.runtime.afw_only_session;
-    const auto count=[&](bool full,bool luke) {
-        return benchmark_execution_plan(full,luke,modern,draft.advanced_mode,state.runtime.eye_long_side,
-            state.connected?state.runtime.rife_max_multiplier:4,draft.rife_resolution,true,aer,state.runtime.dlssg_max_multiplier).size();
+    if(state.connected && state.runtime.afw_only_session)
+        notice(p,Tone::warn,"Frame Reconstruction only is active. Disable it in Reconstruction and restart the game to run tests.");
+
+    // Mode selector: Stereo vs AER (supports Luke Ross, UEVR AFR, and Mutar / generic AER).
+    group_title(p,"Mode");
+    int mode_idx=ui.bench_options.mode==BenchmarkMode::aer ? 1 : 0;
+    constexpr Help mode_help{"Test mode","Stereo tests normal stereo frame generation (2X/3X/4X). AER tests Alternate-Eye Rendering (AER Stereo 1X FPS and AER 2X FPS, plus OSR comparison when Luke Ross or UEVR AFR is detected)."};
+    if(segmented(p,"Rendering","Benchmark mode",mode_idx,{{"Stereo"},{"AER (Luke / UEVR / Mutar)"}},mode_help,active)) {
+        ui.bench_options.mode=mode_idx==1 ? BenchmarkMode::aer : BenchmarkMode::stereo;
+        ui.bench_mode_manual=true;
+        if(mode_idx==1 && has_osr)ui.bench_options.include_osr=true;
+    }
+    const bool aer_mode=(ui.bench_options.mode==BenchmarkMode::aer);
+    if(state.connected) {
+        const char* source_text=state.runtime.luke_detected ? "Detected: Luke Ross (OSR + AER available)"
+            : state.runtime.uevr_osr ? "Detected: UEVR Alternating/AFR (OSR + AER available)"
+            : state.runtime.reframework_osr ? "Detected: REFramework AFR (OSR + AER available)"
+            : aer_mode ? "Mode: Generic AER (e.g. Mutar mods — AER Stereo 1X FPS / 2X FPS)"
+            : "Mode: Standard Stereo";
+        reason(p,source_text);
+        if(has_osr && !aer_mode)
+            notice(p,Tone::warn,"An alternate-eye mod (Luke Ross / UEVR AFR) is attached. Switch to AER mode unless you specifically want to test Stereo.");
+        if(!dlss_detected)
+            reason(p,"Native DLSS guides not observed — Hybrid, DLSS-G and FSR will fail-fast skip if DLSS is off.");
+        if(!rife_installed)
+            reason(p,"RIFE runtime not detected — RIFE trials will skip automatically (or uncheck RIFE in Customize tests).");
+    }
+
+    const bool locked=active||!state.connected||!independent||route_pending||state.runtime.afw_only_session;
+    const unsigned rife_max=state.connected ? state.runtime.rife_max_multiplier : 4;
+    const unsigned dlssg_max=state.connected ? state.runtime.dlssg_max_multiplier : 0;
+    const auto count_for=[&](const BenchmarkOptions& opts) {
+        return benchmark_execution_plan(opts,draft.rife_resolution,vendor,uevr_osr,has_osr,rife_max,dlssg_max).size();
     };
-    group_title(p,"Suites");
-    const bool optical=suite(p,"Without vectors","Run###Tests without vectors",count(false,false),locked);
-    const bool complete=suite(p,"Complete","Run###Complete tests",count(true,false),locked);
-    const bool luke=suite(p,"Luke Ross","Run###Test Luke Ross",count(false,true),locked||!state.runtime.luke_detected);
-    if(optical || complete || luke) {
+
+    const bool stop_refresh=ui.bench_options.stop_at_refresh;
+    const auto opt_preset=benchmark_preset_optical(aer_mode,stop_refresh);
+    const auto comp_preset=benchmark_preset_complete(aer_mode,stop_refresh);
+    const auto aer_osr_preset=benchmark_preset_aer_osr(has_osr,true,stop_refresh);
+
+    group_title(p,"Presets");
+    std::optional<BenchmarkOptions> launch;
+    if(!aer_mode) {
+        if(suite(p,"Without vectors","Run###Tests without vectors",count_for(opt_preset),locked))
+            launch=opt_preset;
+        if(suite(p,"Complete","Run###Complete tests",count_for(comp_preset),locked))
+            launch=comp_preset;
+    } else {
+        if(suite(p,"AER without vectors","Run###Tests without vectors",count_for(opt_preset),locked))
+            launch=opt_preset;
+        if(suite(p,"AER complete","Run###Complete tests",count_for(comp_preset),locked))
+            launch=comp_preset;
+        if(suite(p,"AER + OSR (Luke Ross / UEVR AFR)","Run###Test AER OSR",has_osr ? count_for(aer_osr_preset) : 0,locked||!has_osr))
+            launch=aer_osr_preset;
+    }
+
+    // Custom test builder for fast targeted A/B runs.
+    if(disclosure(p,"Customize tests",radeon ? "Radeon (FidelityFX)" : "")) {
+        auto& co=ui.bench_options;
+        toggle_row(p,"OpticalFlow","Bench OpticalFlow",co.include_optical,{},active);
+        toggle_row(p,"RIFE","Bench RIFE",co.include_rife,{},active);
+        toggle_row(p,"Hybrid (needs DLSS)","Bench Hybrid",co.include_hybrid,{},active);
+        if(!radeon) toggle_row(p,"DLSS-G (needs DLSS)","Bench DLSS-G",co.include_dlssg,{},active);
+        else co.include_dlssg=false;
+        toggle_row(p,"FSR 3.1 (needs DLSS)","Bench FSR",co.include_fsr,{},active);
+        if(aer_mode) {
+            toggle_row(p,"OSR Normal & Faster (Luke / UEVR)","Bench OSR",co.include_osr,
+                {"OSR tests","Tests OSR Normal and Faster alone and combined with frame generation. Requires Luke Ross or UEVR AFR."},active||!has_osr);
+        }
+        if(!radeon) {
+            toggle_row(p,"Also include FidelityFX","Bench FidelityFX",co.include_fidelityfx,
+                {"Include FidelityFX","Adds FidelityFX OpticalFlow / Hybrid alongside NVIDIA engines on NVIDIA GPUs."},active);
+        } else {
+            reason(p,"Radeon GPU: OpticalFlow and Hybrid automatically use FidelityFX.");
+        }
+        if(!aer_mode || (co.include_osr && has_osr))
+            toggle_row(p,"Include 3X","Bench 3X",co.include_3x,{},active);
+        const char* four_x_label=!aer_mode ? "Include 4X"
+            : (co.include_osr && has_osr) ? "Include 4X / AER 2X FPS" : "Include AER 2X FPS";
+        toggle_row(p,four_x_label,"Bench 4X",co.include_4x,{},active);
+        if(suite(p,"Run custom selection","Run###Run custom tests",count_for(co),locked))
+            launch=co;
+        disclosure_end();
+    }
+
+    if(launch) {
+        ui.bench_apply_status.clear();
         ui.dirty|=changed;finish_settings_widget_edits(ui);
-        if(!ui.dirty) static_cast<void>(start_benchmark(complete,luke));
+        if(!ui.dirty) static_cast<void>(start_benchmark(*launch));
         synchronize_settings_widgets(ui,snapshot());changed=false;
     }
+
+    group_title(p,"Options");
     changed|=toggle_row(p,"Auto pick best one","Auto pick best one",draft.benchmark_auto_pick,kHelpAuto,active);
+    toggle_row(p,"Stop once refresh is reached","Stop once refresh is reached",ui.bench_options.stop_at_refresh,kHelpStopAtRefresh,active);
+
+    benchmark_results_table(p,active);
+
     if(disclosure(p,"How tests work","")) {
         reason(p,"10 seconds per configuration: 2.5 seconds settling, then 7.5 seconds measured. Compilation and route setup finish before this interval. Diagnostic logging can remain off.");
-        reason(p,"Independent only, without legacy pacing combinations. FidelityFX and AFW are excluded. Hybrid is tested with native vectors, including AER, and excluded with OSR.");
-        reason(p,"Without vectors tests OpticalFlow NVIDIA and RIFE. Complete also tests supported Hybrid NVIDIA, DLSS-G and FSR configurations. These suites retain the stereo/AER mode selected before starting.");
-        reason(p,"Luke Ross tests OSR normal and faster, alone or with OpticalFlow NVIDIA and RIFE, then raw AER with OpticalFlow NVIDIA, RIFE, Hybrid NVIDIA, DLSS-G and FSR. One RIFE Quality is captured before the suite.");
-        reason(p,"All 2X candidates finish first, followed by every supported 3X and 4X configuration, even after reaching headset refresh. AER skips 3X. Unsupported or unavailable configurations remain n.a. in CSV.");
-        reason(p,"Close the menu and keep the same test scene. Stop restores original settings. Completion restores them unless Auto pick best one selects a valid result. Memory is sampled once near the end of each trial. Tests keep the startup DLSS-G preset and never change its NVIDIA profile. A is the initial preference; changing presets requires restarting the game.");
+        reason(p,"Independent pacing only. Stereo tests normal stereo 2X/3X/4X. AER tests AER Frame Gen (Stereo 1X FPS / 2X FPS, for Luke Ross, UEVR AFR and Mutar mods) and compares OSR Normal/Faster when Luke Ross or UEVR AFR is attached.");
+        reason(p,"Without vectors tests OpticalFlow and RIFE. Complete adds Hybrid, DLSS-G and FSR. On Radeon GPUs, OpticalFlow and Hybrid use FidelityFX automatically. Your chosen RIFE model and quality are preserved.");
+        reason(p,"Fail-fast skips unavailable routes (missing DLSS guides, RIFE errors, unsupported multi-frame) instead of waiting out the full 10 seconds or aborting the suite. Enable 'Stop once refresh is reached' to skip 3X/4X once 2X locks headset Hz.");
+        reason(p,"Close the menu and keep the same test scene. Stop restores original settings. Completion restores them unless Auto pick best one selects a valid result, and you can apply any completed row from the Results table.");
         disclosure_end();
     }
     return changed;
@@ -1535,8 +2264,11 @@ void status_pane(Panel& p) {
     const auto cell_help=[&](float x,float top,Help help) {
         label_help(p,help,{base.x+x,base.y+top},{base.x+x+cell,base.y+top+row_height});
     };
-    value_cell(p,"Real",rates.real,current && m.rates_valid,true,left,y);cell_help(left,y,kHelpReal);
-    value_cell(p,"Generated",rates.generated,current && m.rates_valid,true,left+cell,y);cell_help(left+cell,y,kHelpGeneratedRate);
+    const bool eye_equiv = current && m.aer_eye_equivalents;
+    value_cell(p,eye_equiv ? "Real eyes" : "Real",rates.real,current && m.rates_valid,true,left,y);
+    cell_help(left,y,eye_equiv ? kHelpRealEyes : kHelpReal);
+    value_cell(p,eye_equiv ? "Gen eyes" : "Generated",rates.generated,current && m.rates_valid,true,left+cell,y);
+    cell_help(left+cell,y,eye_equiv ? kHelpGenEyes : kHelpGeneratedRate);
     y+=row_height;
     value_cell(p,"Display Hz",m.display_hz,current && m.display_hz>0,true,left,y);
     cell_help(left,y,m.display_source==InterfaceSource::steamvr_display ? kHelpHzSteam : kHelpHzOpenXr);
@@ -1580,13 +2312,104 @@ void status_pane(Panel& p) {
         heading(ui.help_title);
         ImGui::TextUnformatted(ui.help_body);
     } else {
+        // Standout Foveated Gain banner pill in the right-hand Status pane (visible from any tab).
+        if (state.desired.foveated_enabled && state.connected && state.runtime.foveated_active) {
+            const float fallback_fms = (current && m.rates_valid && rates.real > 1.0F) ? (1000.0F / rates.real) : 0.0F;
+            const auto gain = xrfg::foveated::compute_foveated_gain(
+                state.runtime.foveated_gpu_timing_valid,
+                state.runtime.foveated_baseline_ms, state.runtime.foveated_dlss_ms,
+                state.runtime.foveated_passes_per_frame, state.runtime.foveated_eval_interval_ms, fallback_fms,
+                state.desired.foveated_center_width, state.desired.foveated_center_height,
+                state.desired.foveated_history_guard,
+                state.desired.foveated_center_preset, state.desired.foveated_periphery_preset,
+                state.desired.foveated_periphery_scale);
+            const bool positive = gain.dlss_reduction_pct >= 0.0F;
+            const bool cnn_upgrade = gain.transformer_upgrade_over_cnn;
+            const float pill_h = p.compact ? 48.F : std::round(44.F * p.scale);
+            const ImVec2 ppos = ImGui::GetCursorScreenPos();
+            auto* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(ppos, {ppos.x + width, ppos.y + pill_h}, positive ? rgb(0x10332b) : (cnn_upgrade ? p.c.accent_soft : p.c.warn_soft), kCardRadius);
+            dl->AddRect(ppos, {ppos.x + width, ppos.y + pill_h}, positive ? p.c.ok : (cnn_upgrade ? p.c.accent : p.c.warn), kCardRadius, 0, p.m.border * 1.5F);
+            char hline[48]{}, dline[64]{};
+            if (gain.gpu_measured && cnn_upgrade) {
+                std::snprintf(hline, sizeof(hline), "FOVEATED DLSS %s",
+                    xrfg::foveated::center_preset_short_name(state.desired.foveated_center_preset));
+                std::snprintf(dline, sizeof(dline), "Transformer (%+.2fms vs CNN)", -gain.saved_ms_per_frame);
+            } else if (gain.gpu_measured && gain.fps_gain_valid) {
+                std::snprintf(hline, sizeof(hline), "FOVEATED %+d%% FPS", static_cast<int>(std::lround(gain.est_fps_gain_pct)));
+                std::snprintf(dline, sizeof(dline), "%s%d%% DLSS  (%.1fms saved)",
+                    gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                    static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))), gain.saved_ms_per_frame);
+            } else if (gain.gpu_measured) {
+                std::snprintf(hline, sizeof(hline), "FOVEATED %s%d%% DLSS",
+                    gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                    static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))));
+                std::snprintf(dline, sizeof(dline), "%.2f vs %.2f ms", gain.dlss_foveated_ms, gain.dlss_baseline_ms);
+            } else {
+                std::snprintf(hline, sizeof(hline), "FOVEATED %s%d%% EST",
+                    gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                    static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))));
+                std::snprintf(dline, sizeof(dline), "DLSS workload reduction");
+            }
+            {
+                FaceScope mono(face_mono, p.m.body);
+                dl->AddText({ppos.x + 10.F * p.scale, ppos.y + 6.F * p.scale}, positive ? p.c.ok : (cnn_upgrade ? p.c.accent : p.c.warn), hline);
+            }
+            {
+                FaceScope reg(face_sans, p.m.label * 0.92F);
+                dl->AddText({ppos.x + 10.F * p.scale, ppos.y + 24.F * p.scale}, p.c.ink, dline);
+            }
+            ImGui::Dummy(ImVec2(width, pill_h + 6.F));
+        }
         heading("Status");
         // Problems first, because a long list clips at the bottom of the pane.
         std::vector<std::pair<Tone,std::string>> lines;
+        if (const auto resolution = interface_resolution_text(state); !resolution.empty())
+            lines.push_back({Tone::ok, "Resolution: " + resolution});
         const auto vectors=interface_vectors_text(state,now);
         lines.push_back({vectors=="DLSS" ? Tone::ok : Tone::idle,"Vectors: "+std::string(vectors)});
         const auto reconstruction=interface_reconstruction_text(state,now);
         lines.push_back({reconstruction.ends_with(": Off") ? Tone::idle : Tone::ok,std::string(reconstruction)});
+        if (state.desired.foveated_enabled) {
+            if (!state.connected) lines.push_back({Tone::idle,"Foveated: waiting"});
+            else if (!state.runtime.foveated_layer_loaded) lines.push_back({Tone::warn,"Foveated: layer not loaded"});
+            else if (state.runtime.foveated_fallback) lines.push_back({Tone::warn,"Foveated: fallback"});
+            else if (state.runtime.foveated_active) {
+                const float fallback_frame_ms = (current && m.rates_valid && rates.real > 1.0F) ? (1000.0F / rates.real) : 0.0F;
+                const auto gain = xrfg::foveated::compute_foveated_gain(
+                    state.runtime.foveated_gpu_timing_valid,
+                    state.runtime.foveated_baseline_ms, state.runtime.foveated_dlss_ms,
+                    state.runtime.foveated_passes_per_frame, state.runtime.foveated_eval_interval_ms, fallback_frame_ms,
+                    state.desired.foveated_center_width, state.desired.foveated_center_height,
+                    state.desired.foveated_history_guard,
+                    state.desired.foveated_center_preset, state.desired.foveated_periphery_preset,
+                    state.desired.foveated_periphery_scale);
+                char gbuf[128]{};
+                if (gain.gpu_measured && gain.transformer_upgrade_over_cnn) {
+                    std::snprintf(gbuf, sizeof(gbuf), "Foveated: Transformer %s center (%+.2fms vs CNN)",
+                        xrfg::foveated::center_preset_short_name(state.desired.foveated_center_preset),
+                        -gain.saved_ms_per_frame);
+                } else if (gain.gpu_measured && gain.fps_gain_valid) {
+                    std::snprintf(gbuf, sizeof(gbuf), "Foveated: %+d%% FPS (%s%d%% DLSS, %.1fms saved)",
+                        static_cast<int>(std::lround(gain.est_fps_gain_pct)),
+                        gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                        static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))),
+                        gain.saved_ms_per_frame);
+                } else if (gain.gpu_measured) {
+                    std::snprintf(gbuf, sizeof(gbuf), "Foveated: %s%d%% DLSS (%.1f vs %.1fms)",
+                        gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                        static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))),
+                        gain.dlss_foveated_ms, gain.dlss_baseline_ms);
+                } else {
+                    std::snprintf(gbuf, sizeof(gbuf), "Foveated: %s%d%% DLSS est. (%s/%s)",
+                        gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                        static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))),
+                        xrfg::foveated::center_preset_short_name(state.desired.foveated_center_preset),
+                        xrfg::foveated::periphery_preset_short_name(state.desired.foveated_periphery_preset));
+                }
+                lines.push_back({(gain.dlss_reduction_pct >= 0.0F || gain.transformer_upgrade_over_cnn) ? Tone::ok : Tone::warn, gbuf});
+            } else lines.push_back({Tone::idle,"Foveated: waiting for DLSS"});
+        }
         if (const auto identity = interface_eye_identity_text(state,now); !identity.empty())
             lines.push_back({Tone::ok,std::string(identity)});
         const auto explanation=interface_status_text(state,false);
@@ -1609,8 +2432,9 @@ void status_pane(Panel& p) {
 }
 
 struct Section {const char* name;const char* child;Icon icon;};
-constexpr std::array<Section,7> kSections{{
+constexpr std::array<Section,8> kSections{{
     {"Frame generation","Generation",Icon::frames},{"Reconstruction","Framewarp",Icon::eyes},{"Neural Rendering","Neural",Icon::neural},
+    {"Foveated","Foveated",Icon::foveated},
     {"LR resolution fix","LRResolution",Icon::eyes},
     {"Overlay","Overlay",Icon::gauge},{"Logging","Logging",Icon::log},{"Tests","Tests",Icon::stopwatch}}};
 constexpr int kTestsSection = int(kSections.size()) - 1;
@@ -1623,13 +2447,19 @@ std::string section_summary(const Panel& p,int index,bool& live,bool& alert) {
     alert=false;
     switch(index) {
     case 0: {
-
-        live=interface_generation_active(state);
+        live=interface_generation_active(state) ||
+            (state.desired.enabled && state.runtime.generation_mode==3 && !state.runtime.provider_error &&
+             interface_state_text(state)=="Fallback");
         if(!draft.enabled)return "Off";
         constexpr const char* names[]{"OpticalFlow","FSR 3.1","DLSS-G","Hybrid","RIFE"};
         std::string text=names[std::clamp(draft.frame_generation,0,4)];
-        if(draft.frame_generation!=1)text+=" "+std::to_string(generation_multiplier(draft))+"X";
-        if(draft.ofr_enabled)text+=" / AER";
+        if(draft.ofr_enabled) {
+            text+=(generation_multiplier(draft)==4) ? " / AER 2X FPS" : " / AER Stereo";
+        } else if(draft.auto_multiplier && auto_multiplier_route(draft) && !(state.connected && (reconstruction_source(state.runtime) || state.runtime.afw_only_session))) {
+            if(state.connected && state.runtime.auto_multiplier_active)
+                text+=" Auto ("+std::to_string(std::clamp(state.runtime.frame_multiplier,1U,4U))+"X)";
+            else text+=" Auto";
+        } else if(draft.frame_generation!=1)text+=" "+std::to_string(generation_multiplier(draft))+"X";
         return text;
     }
     case 1: {
@@ -1643,14 +2473,65 @@ std::string section_summary(const Panel& p,int index,bool& live,bool& alert) {
     case 2:
         live=state.connected && draft.nr_enabled && state.runtime.nr_running;
         alert=state.connected && draft.nr_enabled && state.runtime.nr_model_missing;
-        return alert ? "Model missing" : draft.nr_enabled ? "On" : "Off";
-    case 3: return "SteamVR";
-    case 4: return draft.overlay_enabled ? "Counter on" : "Counter off";
-    case 5:
+        return alert ? "Model missing" : draft.nr_enabled ? (draft.foveated_nr ? "On (Foveated)" : "On") : "Off";
+    case 3: {
+        if(!draft.foveated_enabled) {
+            if(draft.foveated_nr && draft.foveated_synthesis) {
+                live = state.connected && ((draft.nr_enabled && state.runtime.nr_running) || state.runtime.afw_running || interface_generation_active(state));
+                return "NR + Hybrid/OSR";
+            }
+            if(draft.foveated_nr) {
+                live = state.connected && draft.nr_enabled && state.runtime.nr_running;
+                return "NR only";
+            }
+            if(draft.foveated_synthesis) {
+                live = state.connected && (state.runtime.afw_running || interface_generation_active(state));
+                return "Hybrid / OSR";
+            }
+            return "Off";
+        }
+        live=state.connected && draft.foveated_enabled && state.runtime.foveated_active;
+        alert=state.connected && draft.foveated_enabled && (!state.runtime.foveated_layer_loaded || state.runtime.foveated_fallback);
+        if(alert)return state.runtime.foveated_layer_loaded ? "Fallback" : "Not loaded";
+        if(live && state.runtime.foveated_gpu_timing_valid) {
+            const auto& tm = state.runtime.telemetry;
+            const float fallback_fms = (tm.rates_valid && tm.game_fps > 1.0F) ? (1000.0F / tm.game_fps) : 0.0F;
+            const auto g = xrfg::foveated::compute_foveated_gain(
+                true, state.runtime.foveated_baseline_ms, state.runtime.foveated_dlss_ms,
+                state.runtime.foveated_passes_per_frame, state.runtime.foveated_eval_interval_ms, fallback_fms,
+                draft.foveated_center_width, draft.foveated_center_height, draft.foveated_history_guard,
+                draft.foveated_center_preset, draft.foveated_periphery_preset, draft.foveated_periphery_scale);
+            char sb[40]{};
+            if(g.transformer_upgrade_over_cnn)
+                std::snprintf(sb, sizeof(sb), "%s/%s (%+.1fms)",
+                    xrfg::foveated::center_preset_short_name(draft.foveated_center_preset),
+                    xrfg::foveated::periphery_preset_short_name(draft.foveated_periphery_preset),
+                    -g.saved_ms_per_frame);
+            else if(g.fps_gain_valid)
+                std::snprintf(sb, sizeof(sb), "%+d%%  %s/%s", static_cast<int>(std::lround(g.est_fps_gain_pct)),
+                    xrfg::foveated::center_preset_short_name(draft.foveated_center_preset),
+                    xrfg::foveated::periphery_preset_short_name(draft.foveated_periphery_preset));
+            else
+                std::snprintf(sb, sizeof(sb), "%s%d%%  %s/%s", g.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                    static_cast<int>(std::lround(std::fabs(g.dlss_reduction_pct))),
+                    xrfg::foveated::center_preset_short_name(draft.foveated_center_preset),
+                    xrfg::foveated::periphery_preset_short_name(draft.foveated_periphery_preset));
+            return sb;
+        }
+        const std::string presets = std::string(xrfg::foveated::center_preset_short_name(draft.foveated_center_preset)) + "/" +
+            xrfg::foveated::periphery_preset_short_name(draft.foveated_periphery_preset);
+        if(draft.foveated_nr && draft.foveated_synthesis) return "All (" + presets + ")";
+        if(draft.foveated_nr) return "DLSS (" + presets + ") + NR";
+        if(draft.foveated_synthesis) return "DLSS (" + presets + ") + OSR";
+        return "DLSS (" + presets + ")";
+    }
+    case 4: return "SteamVR";
+    case 5: return draft.overlay_enabled ? "Counter on" : "Counter off";
+    case 6:
         live=state.connected && state.runtime.logging_active;
         return draft.diagnostics ? "On" : "Off";
     default:
-        return benchmark_active(state.benchmark) ? "Running" : benchmark_enabled() ? "Ready" : "Off in tray";
+        return benchmark_active(state.benchmark) ? "Running" : "Ready";
     }
 }
 
@@ -1690,6 +2571,9 @@ void rail(Panel& p,float width,float full_width) {
 
 Tone state_tone(const Snapshot& state,std::string_view text) {
     if(state.desired.enabled && state.desired.frame_generation==4 && state.runtime.rife_error)return Tone::danger;
+    if(state.desired.enabled && state.desired.ofr_enabled && state.runtime.generation_mode==3 &&
+       state.runtime.motion_source==1 && state.runtime.generation_state!=GenerationState::ready &&
+       !state.runtime.provider_error && interface_aer_active(state,GetTickCount64()))return Tone::warn;
     if(interface_generation_active(state) || interface_afw_only_active(state,GetTickCount64()))return Tone::ok;
     return text=="Fallback" || text=="Applying settings" ? Tone::warn : Tone::idle;
 }
@@ -1708,7 +2592,7 @@ void header(Panel& p,SettingsWidgetOptions& options,std::optional<Snapshot>& sel
     {
         FaceScope scope(face_sans,p.m.label);
         ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("0.4.0 (v%d)",XRFG_IMPLEMENTATION_VERSION);
+        ImGui::TextDisabled("0.5.0 (v%d)",XRFG_IMPLEMENTATION_VERSION);
     }
     ImGui::SameLine();
     ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX()+10.F*p.scale,rail_width+kPad));
@@ -1871,9 +2755,10 @@ bool render_settings_widgets(SettingsWidgetState& ui, const Snapshot& initial,
     case 0: changed|=generation(current);break;
     case 1: changed|=framewarp(current);break;
     case 2: changed|=neural(current);break;
-    case 3: lr_resolution(current);break;
-    case 4: changed|=overlay(current);break;
-    case 5: changed|=logging(current);break;
+    case 3: changed|=foveated_section(current);break;
+    case 4: lr_resolution(current);break;
+    case 5: changed|=overlay(current);break;
+    case 6: changed|=logging(current);break;
     default: changed|=tests(current);break;
     }
     ImGui::EndChild();

@@ -18,6 +18,8 @@
 #include "xrfg/bridge_flight_logger.hpp"
 #include "xrfg/two_frame_capture.hpp"
 #include "xrfg/neural_rendering.hpp"
+#include "xrfg/foveated_bridge.hpp"
+#include "xrfg/foveated_math.hpp"
 #include "xrfg/d3d12_native_binding.hpp"
 #include "xrfg/vulkan_native_ingress.hpp"
 #include "xrfg/ngx_feature_metadata.hpp"
@@ -1350,7 +1352,8 @@ std::shared_ptr<const DlssMotionVectorFrame> capture(ID3D12GraphicsCommandList* 
     }
     if(!scoped_camera)exact_camera=native_ingress::apply_camera(g,cmd.Get());
     // OSR may consume this DLSS submission on a different D3D12 queue.
-    if (uevr_timing && autonomous::uevr_osr_attached.load(std::memory_order_acquire))
+    if ((uevr_timing && autonomous::uevr_osr_attached.load(std::memory_order_acquire)) ||
+        (!luke && autonomous::reframework_osr_attached.load(std::memory_order_acquire)))
         g.direct_output_receipt = true;
     g.native_production_sequence=production_sequence;
     if(exact_camera)g.depth=depth.Get();
@@ -1461,8 +1464,150 @@ std::shared_ptr<const DlssMotionVectorFrame> capture(ID3D12GraphicsCommandList* 
     }
     return frame;
 }
+thread_local bool g_foveated_internal_ngx = false;
+struct FoveatedInternalNgxGuard {
+    bool previous{};
+    FoveatedInternalNgxGuard() noexcept : previous(g_foveated_internal_ngx) { g_foveated_internal_ngx = true; }
+    ~FoveatedInternalNgxGuard() noexcept { g_foveated_internal_ngx = previous; }
+};
+template<UINT slot> int foveated_ngx_create(ID3D12GraphicsCommandList* list, int feature_id,
+    NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** out) {
+    return static_cast<int>(state().modules[slot].create(
+        list, static_cast<NVSDK_NGX_Feature>(feature_id), params, out));
+}
+template<UINT slot> int foveated_ngx_evaluate(ID3D12GraphicsCommandList* list,
+    const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params, void* cb) {
+    return static_cast<int>(state().modules[slot].evaluate(list, handle, params, cb));
+}
+template<UINT slot> int foveated_ngx_release(NVSDK_NGX_Handle* handle) {
+    return static_cast<int>(state().modules[slot].release(handle));
+}
+// Resolves the DLSS stream eye hint once per evaluation so before_sr,
+// Foveated DLSS, and after_sr all share the same physical eye without calling
+// stateful single-stream AFR prediction multiple times on the same frame.
+int resolve_eval_stream_eye(
+    std::uint64_t primary_stream,
+    std::uint64_t fallback_stream = 0u,
+    std::uint64_t note_stream = 0u) noexcept {
+    const std::uint64_t effective_note = note_stream ? note_stream : (primary_stream ? primary_stream : fallback_stream);
+    if (effective_note) {
+        foveated::note_dlss_stream_eval(effective_note);
+    }
+    const bool allow_afr = !native_ingress::luke_detected();
+    int eye = primary_stream ? foveated::lookup_stream_eye(primary_stream, allow_afr) : -1;
+    if (eye < 0 && fallback_stream && fallback_stream != primary_stream) {
+        eye = foveated::lookup_stream_eye(fallback_stream, allow_afr);
+    }
+    return eye;
+}
+template<UINT slot> bool try_evaluate_foveated(ID3D12GraphicsCommandList* list,
+    const NVSDK_NGX_Handle* h, const Feature& meta, const NVSDK_NGX_Parameter* p,
+    NVSDK_NGX_Result& out_result, std::uint64_t fallback_eye_stream = 0u,
+    int pre_resolved_eye = -2) noexcept {
+    const bool foveated_eligible =
+        meta.type == NVSDK_NGX_Feature_SuperSampling || meta.type == NVSDK_NGX_Feature_RayReconstruction;
+    const std::uint64_t eye_stream = fallback_eye_stream ? fallback_eye_stream : reinterpret_cast<std::uint64_t>(h);
+    if (pre_resolved_eye == -2 && foveated_eligible && eye_stream) {
+        foveated::note_dlss_stream_eval(eye_stream);
+    }
+    if (!foveated::is_enabled()) return false;
+    if (!foveated_eligible) return false;
+    if (state().modules[slot].replacement_implementation) return false;
+    const auto api = foveated::resolve_api();
+    if (!api || !api->evaluate_d3d12) return false;
+    if (!state().modules[slot].create || !state().modules[slot].evaluate || !state().modules[slot].release)
+        return false;
+
+    foveated::SourceFeatureInfo info{};
+    info.handle_id = meta.identity;
+    info.create_flags = meta.flags;
+    info.flags_known = meta.flags_known;
+    info.width = meta.width;
+    info.height = meta.height;
+    info.out_width = meta.out_width;
+    info.out_height = meta.out_height;
+    info.is_ray_reconstruction = (meta.type == NVSDK_NGX_Feature_RayReconstruction);
+    info.luke_detected = native_ingress::luke_detected();
+    int eye_hint = pre_resolved_eye;
+    if (eye_hint == -2) {
+        eye_hint = h ? foveated::lookup_stream_eye(reinterpret_cast<std::uint64_t>(h), !info.luke_detected) : -1;
+        if (eye_hint < 0 && fallback_eye_stream) {
+            eye_hint = foveated::lookup_stream_eye(fallback_eye_stream, !info.luke_detected);
+        }
+    }
+    info.eye_hint = eye_hint;
+    if (info.luke_detected) {
+        const auto cam = native_ingress::streamline_camera::current(false);
+        if (cam.valid) {
+            const auto proj = foveated::projection_info_from_matrix(cam.projection);
+            if (proj.optical_valid) {
+                info.dlss_optical_valid = true;
+                info.dlss_optical_u = proj.optical_u;
+                info.dlss_optical_v = proj.optical_v;
+            }
+            if (proj.focal_valid) {
+                info.dlss_focal_valid = true;
+                info.dlss_focal_x = proj.focal_x;
+                info.dlss_focal_y = proj.focal_y;
+            }
+        }
+    }
+
+    foveated::D3D12NgxDispatch ngx{};
+    ngx.create = &foveated_ngx_create<slot>;
+    ngx.evaluate = &foveated_ngx_evaluate<slot>;
+    ngx.release = &foveated_ngx_release<slot>;
+
+    struct InvokeCtx {
+        const foveated::ApiV1* api;
+        ID3D12GraphicsCommandList* list;
+        const foveated::SourceFeatureInfo* info;
+        const NVSDK_NGX_Parameter* params;
+        const foveated::D3D12NgxDispatch* ngx;
+        int result{};
+    } ctx{api.get(), list, &info, p, &ngx, static_cast<int>(NVSDK_NGX_Result_Fail)};
+
+    FoveatedInternalNgxGuard internal_guard;
+    const bool handled = neural_rendering::run_with_preserved_command_list_state(
+        list,
+        [](void* raw) noexcept -> bool {
+            auto* c = static_cast<InvokeCtx*>(raw);
+            return c->api->evaluate_d3d12(c->list, c->info, c->params, c->ngx, &c->result);
+        },
+        &ctx);
+    if (!handled) return false;
+    out_result = static_cast<NVSDK_NGX_Result>(ctx.result);
+    return true;
+}
+
+struct FoveatedBaselineTimingScope {
+    foveated::ApiRef api{};
+    ID3D12GraphicsCommandList* list{};
+    int token{-1};
+    FoveatedBaselineTimingScope(ID3D12GraphicsCommandList* l, const Feature& meta,
+        const NVSDK_NGX_Parameter* p, bool active_slot) noexcept {
+        if (!active_slot || !l || !p || !foveated::is_enabled()) return;
+        if (meta.type != NVSDK_NGX_Feature_SuperSampling && meta.type != NVSDK_NGX_Feature_RayReconstruction) return;
+        auto a = foveated::resolve_api();
+        if (!a || !a->begin_baseline_timing_d3d12 || !a->end_baseline_timing_d3d12) return;
+        foveated::SourceFeatureInfo info{};
+        info.handle_id = meta.identity;
+        info.width = meta.width;
+        info.height = meta.height;
+        info.out_width = meta.out_width;
+        info.out_height = meta.out_height;
+        info.is_ray_reconstruction = (meta.type == NVSDK_NGX_Feature_RayReconstruction);
+        token = a->begin_baseline_timing_d3d12(l, &info, p);
+        if (token >= 0) { api = std::move(a); list = l; }
+    }
+    ~FoveatedBaselineTimingScope() noexcept {
+        if (api && list && token >= 0) api->end_baseline_timing_d3d12(list, token);
+    }
+};
+
 template<UINT slot> NVSDK_NGX_Result create(ID3D12GraphicsCommandList* list,NVSDK_NGX_Feature id,
     NVSDK_NGX_Parameter* p,NVSDK_NGX_Handle** out) {
+    if(g_foveated_internal_ngx)return state().modules[slot].create(list,id,p,out);
     if(list)neural_rendering::observe_command_list(list);
     // Preserve the caller's real creation contract before an injector or the
     // native implementation mutates its parameter map. No opaque handle reads.
@@ -1502,6 +1647,37 @@ template<UINT slot> NVSDK_NGX_Result create(ID3D12GraphicsCommandList* list,NVSD
         }
         log("feature",reinterpret_cast<UINT64>(*out),f.flags,(UINT64(f.width)<<32)|f.height,
             (UINT64(f.out_width)<<32)|f.out_height);
+        if((id==NVSDK_NGX_Feature_SuperSampling || id==NVSDK_NGX_Feature_RayReconstruction) &&
+            !state().modules[slot].replacement_implementation) {
+            if(const auto fapi=foveated::resolve_api(); fapi && fapi->on_d3d12_create) {
+                foveated::SourceFeatureInfo finfo{};
+                finfo.handle_id=f.identity;
+                finfo.create_flags=f.flags;
+                finfo.flags_known=f.flags_known;
+                finfo.width=f.width;
+                finfo.height=f.height;
+                finfo.out_width=f.out_width;
+                finfo.out_height=f.out_height;
+                finfo.is_ray_reconstruction=(id==NVSDK_NGX_Feature_RayReconstruction);
+                if(finfo.is_ray_reconstruction) {
+                    int dm=1; UINT rm=0, hwd=1;
+                    const bool dm_ok=NVSDK_NGX_SUCCEED(p->Get("DLSS.Denoise.Mode",&dm));
+                    const bool rm_ok=NVSDK_NGX_SUCCEED(p->Get("DLSS.Roughness.Mode",&rm));
+                    const bool hw_ok=NVSDK_NGX_SUCCEED(p->Get("DLSS.Use.HW.Depth",&hwd));
+                    finfo.rr_denoise_mode=dm;
+                    finfo.rr_roughness_mode=rm;
+                    finfo.rr_use_hw_depth=hwd;
+                    finfo.rr_params_known=dm_ok||rm_ok||hw_ok;
+                }
+                int pq{};
+                if(NVSDK_NGX_SUCCEED(p->Get(NVSDK_NGX_Parameter_PerfQualityValue,&pq))) {
+                    finfo.perf_quality=pq;finfo.perf_quality_known=true;
+                }
+                finfo.creation_node_mask=get<UINT>(p,NVSDK_NGX_Parameter_CreationNodeMask,1u);
+                finfo.visibility_node_mask=get<UINT>(p,NVSDK_NGX_Parameter_VisibilityNodeMask,1u);
+                fapi->on_d3d12_create(&finfo);
+            }
+        }
     }
     return result;
 }
@@ -1547,6 +1723,7 @@ HRESULT complete_color(ID3D12GraphicsCommandList* list,const NVSDK_NGX_Parameter
 template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Handle* h,const NVSDK_NGX_Parameter* p,void* callback) {
     const auto original = c_entry ? state().modules[slot].evaluate_c : state().modules[slot].evaluate;
+    if(g_foveated_internal_ngx)return original(list,h,p,callback);
     // OptiScaler implements the public SR contract without calling NVIDIA's
     // typed DLSS body. Only its outermost entry witnesses completion; a nested
     // C alias or DLSS passthrough must not double-claim the same production.
@@ -1580,8 +1757,10 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         }
     }
     auto native_list=native(list);
-    if(state().modules[slot].replacement_implementation&&p)
+    if(state().modules[slot].replacement_implementation&&p) {
         replacement.expect(native_list.Get(),native(get<ID3D12Resource*>(p,NVSDK_NGX_Parameter_Output)).Get());
+        if(h) replacement.set_outer_stream(reinterpret_cast<std::uint64_t>(h));
+    }
     ComPtr<IUnknown> native_list_identity;
     if(native_list)static_cast<void>(native_list.As(&native_list_identity));
     ComPtr<IUnknown> native_device_identity;
@@ -1788,13 +1967,35 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         state().guide_streams[h]=kKcdPublicStreamNamespace|public_production;
     }
     if(!scope.observes()) {
+        // When OptiScaler proxies DLSS/DLSS-RR onto NVIDIA's real typed
+        // implementation (slots 0/1), outer slot 5 owns guide capture while
+        // the nested typed call still runs Foveated DLSS and before/after-SR NR.
+        const bool optiscaler_typed_passthrough =
+            sr && !state().modules[slot].replacement_implementation &&
+            state().modules[slot].typed_implementation &&
+            replacement.active() && !scope.public_guide_parent();
+        OptiscalerTypedPassthroughGuard passthrough(optiscaler_typed_passthrough);
         // Only guide/color ownership moves to the public boundary. NR retains
         // its existing typed-native before/after SR execution points.
-        if(sr && witness && scope.public_guide_parent()) {
-            try {if(!replacement.active())neural_rendering::before_sr(identity,list,p,queue.Get());}
+        if((sr && witness && scope.public_guide_parent()) || passthrough.active()) {
+            const std::uint64_t fallback_stream = passthrough.active()
+                ? OptiscalerEvaluationScope::active_outer_stream() : 0u;
+            const bool run_native_effects = !replacement.active() || passthrough.active();
+            const int eval_eye = run_native_effects
+                ? resolve_eval_stream_eye(
+                      reinterpret_cast<std::uintptr_t>(h),
+                      fallback_stream,
+                      fallback_stream ? fallback_stream : reinterpret_cast<std::uintptr_t>(h))
+                : -1;
+            try {if(run_native_effects)neural_rendering::before_sr(identity,list,p,queue.Get(),eval_eye);}
             catch(...){log("native_pre_sr_exception");}
-            const auto result=forward_public();report_replacement(result);
-            if(NVSDK_NGX_SUCCEED(result))try {if(!replacement.active())neural_rendering::after_sr(identity,list,p,queue.Get());}
+            NVSDK_NGX_Result result=NVSDK_NGX_Result_Fail;
+            if(!(run_native_effects && try_evaluate_foveated<slot>(list,h,evaluation_metadata,p,result,fallback_stream,eval_eye))) {
+                FoveatedBaselineTimingScope base_timer(list,evaluation_metadata,p,run_native_effects);
+                result=forward_public();
+            } else {invocation_camera.finish_public(result);result=gta_final.complete(result);}
+            report_replacement(result);
+            if(NVSDK_NGX_SUCCEED(result))try {if(run_native_effects)neural_rendering::after_sr(identity,list,p,queue.Get(),eval_eye);}
             catch(...){log("native_completion_exception");}
             if(gta_enhanced_process())GtaFinalColorScope::native_complete(evaluation_metadata,
                 native_list_identity.Get(),native_device_identity.Get(),list,p,
@@ -1867,6 +2068,13 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         get<ID3D12Resource*>(p,NVSDK_NGX_Parameter_Depth) != nullptr);
     std::shared_ptr<const DlssMotionVectorFrame> frame;
     bool public_transaction{};
+    const bool run_native_effects = sr && !delegate_nr && !replacement.active();
+    const int eval_eye = run_native_effects
+        ? resolve_eval_stream_eye(
+              guide_stream,
+              reinterpret_cast<std::uintptr_t>(h),
+              guide_stream ? guide_stream : reinterpret_cast<std::uintptr_t>(h))
+        : -1;
     if(sr)try {
         if(kcd_production)public_transaction=invocation_camera.consume_public_frame(production_sequence,
             native_list_identity.Get(),native_device_identity.Get(),public_production,frame,list,h,p,evaluation_metadata);
@@ -1875,14 +2083,20 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         if(!public_transaction&&(!logical_production || production_sequence))frame=capture(list,h,p,production_sequence,guide_stream,
             kcd_production?&invocation_camera:nullptr,public_production,nullptr,nullptr,nullptr,
             (original_public||replacement.outermost())?1U:0U);
-        if(!delegate_nr&&!replacement.active())neural_rendering::before_sr(identity,list,p,queue.Get());
+        if(run_native_effects)neural_rendering::before_sr(identity,list,p,queue.Get(),eval_eye);
     }catch(...){log("native_pre_sr_exception");}
     if(original_public&&gta_enhanced_process())
         GtaFinalColorScope::record(evaluation_metadata,native_list_identity.Get(),native_device_identity.Get(),frame,hdr,
             NVSDK_NGX_Result_Success,scope.can_complete());
-    const auto result=forward();report_replacement(result);
+    NVSDK_NGX_Result result=NVSDK_NGX_Result_Fail;
+    const bool foveated_slot = run_native_effects && (witness || !native_available);
+    if(!(foveated_slot && try_evaluate_foveated<slot>(list,h,evaluation_metadata,p,result,0u,eval_eye))) {
+        FoveatedBaselineTimingScope base_timer(list,evaluation_metadata,p,foveated_slot);
+        result=forward();
+    } else result=outlaws_invocation.complete(result);
+    report_replacement(result);
     if(sr&&NVSDK_NGX_SUCCEED(result))try {
-        if(!delegate_nr&&!replacement.active())neural_rendering::after_sr(identity,list,p,queue.Get());
+        if(run_native_effects)neural_rendering::after_sr(identity,list,p,queue.Get(),eval_eye);
         // GTA's enclosing final-caller scope marks after wrapper composition.
         if(scope.can_complete()&&replacement.completed()&&!public_transaction&&!outlaws_family&&
             !(original_public&&gta_enhanced_process())) {
@@ -1908,6 +2122,7 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
     return gta_final.complete(result);
 }
 template<UINT slot> NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
+    if(g_foveated_internal_ngx)return state().modules[slot].release(handle);
     unsigned id{};std::uint64_t guide_stream=reinterpret_cast<UINT64>(handle);
     std::shared_ptr<OutlawsPublicLifetime> outlaws_lifetime;
     {std::scoped_lock lock(state().mutex);auto it=state().features.find(handle);if(it!=state().features.end())id=it->second.identity;
@@ -1957,6 +2172,9 @@ template<UINT slot> NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
             }
         }
         neural_rendering::retire_handle(id);
+        foveated::erase_stream_eye(reinterpret_cast<std::uint64_t>(handle));
+        if(const auto fapi=foveated::resolve_api(); fapi && fapi->on_d3d12_release)
+            fapi->on_d3d12_release(id);
     }
     return result;
 }
@@ -2214,7 +2432,14 @@ void configure_ngx_guide_capture(ID3D12CommandQueue* queue,bool enabled) noexcep
         if(enabled&&queue)configure_dlss_motion_vector_tracking(true);
         // Observe SR/RR input availability even when optical flow needs no
         // owned guide copies. capture() still checks s.active before GPU work.
-        if(!queue||s.started.exchange(true))return;
+        // When Foveated DLSS is enabled without a D3D12 queue (e.g. native
+        // Vulkan or unbridged D3D11 with FG off), still ensure the NGX hook
+        // monitor is running.
+        if(!queue) {
+            if(foveated::is_enabled() || foveated::was_ever_enabled()) start_hook_monitor();
+            return;
+        }
+        if(s.started.exchange(true))return;
         HMODULE pin{}; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
             reinterpret_cast<LPCWSTR>(&configure_ngx_guide_capture),&pin);
         if(GetEnvironmentVariableW(L"XRFG_TEST_NATIVE_DLSSG_DRED",nullptr,0)) {

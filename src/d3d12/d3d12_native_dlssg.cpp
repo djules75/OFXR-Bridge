@@ -564,6 +564,24 @@ void remember_frames(ID3D12Device *d, std::uint32_t frames,bool isolated=false) 
     }
     ngx_frames.push_back({adapter, frames,isolated});
 }
+void clamp_remembered_frames(ID3D12Device *d, std::uint32_t max_frames) noexcept {
+    if (!d) return;
+    {
+        std::scoped_lock lock(direct_mutex);
+        for (auto &item : direct_devices) {
+            if (item.device.Get() == d && item.frames > max_frames) {
+                item.frames = max_frames;
+            }
+        }
+    }
+    const LUID adapter = d->GetAdapterLuid();
+    std::scoped_lock lock(ngx_mutex);
+    for (auto &e : ngx_frames) {
+        if (same_adapter(e.adapter, adapter) && e.frames > max_frames) {
+            e.frames = max_frames;
+        }
+    }
+}
 } // namespace
 
 struct D3D12NativeDlssG::Impl {
@@ -620,6 +638,7 @@ struct D3D12NativeDlssG::Impl {
     std::vector<RetiredFeature> retired_features;
     std::array<EyeHistory, 2> eyes;
     bool shared_stereo{true};
+    bool retain_outputs{};
     UINT seam{kSeam};
     // The feature's resolution, in percent of each eye's, and how the
     // composed frame restores detail when that is below 100.
@@ -735,7 +754,28 @@ struct D3D12NativeDlssG::Impl {
                                                D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                IID_PPV_ARGS(&out));
     }
+    void clear_cached_refs(ID3D12Resource *resource) noexcept {
+        if (!resource) return;
+        for (auto &slot_blocks : blocks) {
+            for (auto &block : slot_blocks) {
+                for (auto &entry : block.resources) {
+                    if (entry.Get() == resource) entry.Reset();
+                }
+            }
+        }
+        for (auto &slot_targets : targets) {
+            for (auto &target : slot_targets) {
+                if (target.image.Get() == resource) target.image.Reset();
+            }
+        }
+    }
     void release_feature(Feature &f) noexcept {
+        clear_cached_refs(f.color.Get());
+        clear_cached_refs(f.motion.Get());
+        clear_cached_refs(f.depth.Get());
+        clear_cached_refs(f.seed_color.Get());
+        for (auto &g : f.generated) clear_cached_refs(g.Get());
+        for (auto &d : f.disable) clear_cached_refs(d.Get());
         release_owned_feature(f.handle,f.direct);
         if (f.params && !f.owned_params) {
             NVSDK_NGX_D3D12_DestroyParameters(f.params);
@@ -820,8 +860,20 @@ struct D3D12NativeDlssG::Impl {
         }
         return S_OK;
     }
-    // The second generated image exists only once 3X asks for it.
+    // Extra generated images exist only while 3X/4X asks for them; dropping
+    // back to 2X retires excess outputs on the current GPU fence.
     HRESULT ensure_outputs(Feature &f, UINT count) {
+        if (count < f.outputs && !retain_outputs) {
+            Feature excess{};
+            for (UINT i = count; i < f.outputs; ++i) {
+                clear_cached_refs(f.generated[i].Get());
+                clear_cached_refs(f.disable[i].Get());
+                excess.generated[i] = std::move(f.generated[i]);
+                excess.disable[i] = std::move(f.disable[i]);
+            }
+            retired_features.push_back({std::move(excess), {}, 0, true});
+            f.outputs = count;
+        }
         for (; f.outputs < count; ++f.outputs) {
             HRESULT hr = texture(color_format, f.generated[f.outputs], false, f.width, f.height);
             if (FAILED(hr)) {
@@ -1149,6 +1201,18 @@ struct D3D12NativeDlssG::Impl {
             unsigned(result), reset, index, e.direct);
         if (NVSDK_NGX_FAILED(result)) {
             if (last_result) last_result->provider_error = unsigned(result);
+            // If a provider advertised multi-frame support (e.g. via global
+            // capability population on a mixed-GPU host or wrapper) yet rejects
+            // count > 1 at evaluation, clamp this adapter back to 2X cleanly.
+            if (!reset && count > 1 &&
+                (result == NVSDK_NGX_Result_FAIL_InvalidParameter ||
+                 result == NVSDK_NGX_Result_FAIL_FeatureNotSupported ||
+                 result == NVSDK_NGX_Result_FAIL_UnsupportedParameter)) {
+                max_outputs = 1;
+                clamp_remembered_frames(device.Get(), 1);
+                report("multi-frame evaluate rejected; clamping to 2X", unsigned(result));
+                return DXGI_ERROR_UNSUPPORTED;
+            }
             // The game's older FG snippet can advertise/create FG yet reject
             // the current SDK's evaluation. Retire only our own feature after
             // its submission fence; never retry on this partially recorded list.
@@ -1297,6 +1361,13 @@ void D3D12NativeDlssG::reset() noexcept {
             e.serial = 0;
         }
     }
+#endif
+}
+void D3D12NativeDlssG::set_retain_outputs(bool retain) noexcept {
+#ifdef XRFG_NATIVE_DLSSG
+    if (impl_) impl_->retain_outputs = retain;
+#else
+    (void)retain;
 #endif
 }
 void D3D12NativeDlssG::submitted(ID3D12Fence *fence, std::uint64_t value, std::uint64_t decision_value) noexcept {
@@ -1766,11 +1837,13 @@ HRESULT D3D12NativeDlssG::record(ID3D12GraphicsCommandList *list, UINT slot, ID3
             snapshot("dlssg_packed_motion", feature.motion.Get(), kRead);
             snapshot("dlssg_packed_depth", feature.depth.Get(), kRead);
             for (UINT output = 0; output < outputs.size(); ++output) {
-                if (FAILED(p.evaluate(list, t, feature, bv[first], *bg->eyes[guide_index(first)],
-                                      eye_params[first], UINT(outputs.size()), output + 1,
-                                      false))) {
+                const HRESULT eval_hr = p.evaluate(list, t, feature, bv[first], *bg->eyes[guide_index(first)],
+                                                   eye_params[first], UINT(outputs.size()), output + 1,
+                                                   false);
+                if (FAILED(eval_hr)) {
                     t.restore();
-                    return skip(Skip::evaluate_failed);
+                    return skip(eval_hr == DXGI_ERROR_UNSUPPORTED ? Skip::multi_frame_unsupported
+                                                                  : Skip::evaluate_failed);
                 }
             }
         }

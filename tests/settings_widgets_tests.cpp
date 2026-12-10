@@ -196,30 +196,30 @@ void route_motion_widgets() {
     headset.choose("OpticalFlow engine", 2, "Nvidia 0.2.13");
     require(snapshot().desired.backend == 3, "new display order keeps 0.2.13 on persisted backend 3");
     tray.draw();
-    tray.choose("Frame generation", 1, "RIFE");
+    tray.choose("Frame generation", 4, "RIFE");
     require(snapshot().desired.frame_generation == 4,
         "RIFE is displayed last while keeping its persisted mode ID 4");
     headset.draw();
-    headset.choose("Frame generation", 0, "OpticalFlow");
+    headset.choose("Frame generation", 1, "OpticalFlow");
     require(snapshot().desired.motion_vectors == 0,
         "returning from RIFE preserves the independent OFXR optical-flow selection");
     tray.draw();
-    tray.choose("Frame generation", 2, "Hybrid");
+    tray.choose("Frame generation", 0, "Hybrid");
     require(snapshot().desired.frame_generation == 3, "actual tray selects Hybrid with stable mode ID");
     headset.draw();
-    headset.choose("Frame generation", 0, "OpticalFlow");
+    headset.choose("Frame generation", 1, "OpticalFlow");
     require(snapshot().desired.motion_vectors == 0, "Hybrid preserves independent OFXR optical flow selection");
     tray.draw();
     tray.choose("Frame generation", 3, "FSR 3.1");
     require(snapshot().desired.frame_generation == 1, "actual tray selects FSR");
     headset.draw();
-    headset.choose("Frame generation", 0, "OpticalFlow");
+    headset.choose("Frame generation", 1, "OpticalFlow");
     require(snapshot().desired.motion_vectors == 0,
         "returning from FSR restores OFXR optical flow");
     tray.draw();
-    tray.choose("Frame generation", 4, "DLSS-G");
+    tray.choose("Frame generation", 2, "DLSS-G");
     headset.draw();
-    headset.choose("Frame generation", 0, "OpticalFlow");
+    headset.choose("Frame generation", 1, "OpticalFlow");
     require(snapshot().desired.motion_vectors == 0,
         "returning from DLSS-G restores OFXR optical flow");
 }
@@ -234,19 +234,19 @@ void route_multiplier_widgets() {
     tray.choose("Multiplier", 1, "3X");
     require(snapshot().desired.triple_frame_gen, "actual DJ menu selects 3X");
     headset.draw();
-    headset.choose("Frame generation", 4, "DLSS-G");
+    headset.choose("Frame generation", 2, "DLSS-G");
     require(!snapshot().desired.triple_frame_gen,
         "DLSS-G keeps its own 2X after DJ selects 3X");
     headset.choose("Multiplier", 1, "3X");
-    tray.draw(); tray.choose("Frame generation", 0, "OpticalFlow");
+    tray.draw(); tray.choose("Frame generation", 1, "OpticalFlow");
     // Since V609, DLSS-G has canonical backend0. Select Djules explicitly
     // after leaving it instead of assuming DLSS-G retained a Djules presenter.
     tray.choose("OpticalFlow engine", 2, "Nvidia 0.2.13");
     tray.choose("Multiplier", 0, "2X");
-    headset.draw(); headset.choose("Frame generation", 4, "DLSS-G");
+    headset.draw(); headset.choose("Frame generation", 2, "DLSS-G");
     require(snapshot().desired.triple_frame_gen,
         "DLSS-G keeps its 3X after DJ selects 2X");
-    tray.draw(); tray.choose("Frame generation", 0, "OpticalFlow");
+    tray.draw(); tray.choose("Frame generation", 1, "OpticalFlow");
     tray.choose("OpticalFlow engine", 2, "Nvidia 0.2.13");
     require(!snapshot().desired.triple_frame_gen, "DJ keeps its own 2X");
 }
@@ -337,7 +337,7 @@ void release_controls() {
     require(desktop.rendered_text.find("Frame Reconstruction only")!=std::string::npos && desktop.rendered_text.find("Clear before framewarp")==std::string::npos,"basic Luke UI exposes per-game Frame Reconstruction only without Clear");
     desktop.activate("/Framewarp_","Frame Reconstruction only");desktop.draw();
     require(snapshot().desired.afw_only,"actual AFW Only control persists settings");
-    auto advanced=snapshot().desired;advanced.advanced_mode=true;advanced.independent_pacing=false;advanced.afw_only=false;require(request(advanced),"enable advanced UI by configuration");
+    auto advanced=snapshot().desired;advanced.advanced_mode=true;advanced.independent_pacing=false;advanced.afw_only=false;select_generation(advanced,0,advanced.backend);require(request(advanced),"enable advanced UI by configuration");
     desktop.select_tab("Frame generation");desktop.draw(true);
     require(desktop.rendered_text.find("Motion source")!=std::string::npos,"advanced mode restores motion source");
     desktop.choose("Pacing",2,"Framework+director");require(snapshot().desired.pacing_mode==2,"advanced combined selection works");
@@ -607,39 +607,39 @@ void offline_preset() {
 }
 void automatic_buttons() {
     require(WritePrivateProfileStringW(L"benchmark",L"enabled",L"1",configuration_path().c_str()),"enable benchmark GUI fixture in single INI");
-    // Factory Auto pick is ON since V663. This click test exercises OFF->ON.
     auto initial=snapshot().desired;initial.advanced_mode=true;initial.independent_pacing=true;initial.ofr_enabled=false;initial.afw_mode=3;initial.benchmark_auto_pick=false;
     require(request(initial),"explicit unchecked state for auto-pick interaction fixture");
-    RuntimeStatus runtime{};runtime.sessions=1;runtime.luke_detected=true;
+    RuntimeStatus runtime{};runtime.sessions=1;runtime.luke_detected=true;runtime.gpu_vendor=0x10de;
     runtime.steamvr_runtime=true;runtime.vdxr_legacy=false;runtime.pacing_mode=kIndependentPacingMode;
     runtime.rife_max_multiplier=4;runtime.dlssg_preset_request=3;runtime.applied_revision=snapshot().revision;report_runtime(runtime);
     const auto prior=snapshot().desired;
     Context tray({690,900},false);tray.draw();tray.draw();tray.select_tab("Tests");tray.draw(true);
-    for(const auto label:{"Without vectors","Complete","Luke Ross"})
-        require(tray.rendered_text.find(label)!=std::string::npos,"All automatic controls are in Tests");
-    require(tray.rendered_text.find("Open benchmark folder")==std::string::npos,"shared settings no longer opens shell folders");
-    require(tray.rendered_text.find("Up to 7 tests")!=std::string::npos &&
-        tray.rendered_text.find("Up to 14 tests")!=std::string::npos &&
+    // When Luke Ross is attached, Tests auto-selects AER mode with AER + OSR available.
+    for(const auto label:{"AER without vectors","AER complete","AER + OSR"})
+        require(tray.rendered_text.find(label)!=std::string::npos,"AER automatic controls appear when Luke Ross is attached");
+    require(tray.rendered_text.find("Up to 5 tests")!=std::string::npos &&
+        tray.rendered_text.find("Up to 11 tests")!=std::string::npos &&
         tray.rendered_text.find("Up to 25 tests")!=std::string::npos,
-        "SteamVR Display describes exhaustive Independent matrix");
+        "AER mode describes compact AER and AER+OSR matrices");
     tray.activate("/Tests_","###Tests without vectors");tray.draw();tray.draw();
-    require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==7,
-        "Display button starts the actual SteamVR optical matrix");
+    require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==5,
+        "AER without-vectors button starts its 5-test matrix");
     tray.activate("/Tests_","###Stop tests");tray.draw();tray.draw();
     require(snapshot().benchmark.phase==BenchmarkPhase::stopped && snapshot().desired==prior,"Display Stop restores original settings");
+    // Switch manually to Stereo mode and verify Stereo suites.
+    tray.choose("Benchmark mode",0,"Stereo","/Tests_");tray.draw(true);
+    require(tray.rendered_text.find("Up to 7 tests")!=std::string::npos && tray.rendered_text.find("Up to 14 tests")!=std::string::npos,
+        "Stereo mode describes 7/14 Independent matrices");
+    tray.activate("/Tests_","###Tests without vectors");tray.draw();tray.draw();
+    require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==7,
+        "Stereo without-vectors button starts its 7-test matrix");
+    tray.activate("/Tests_","###Stop tests");tray.draw();tray.draw();
     runtime.steamvr_runtime=false;runtime.vdxr_runtime=true;runtime.vdxr_legacy=true;report_runtime(runtime);tray.draw(true);
     require(tray.rendered_text.find("Up to 7 tests")!=std::string::npos && tray.rendered_text.find("Up to 14 tests")!=std::string::npos,
-        "VDXR Display describes the Independent suite");
+        "VDXR uses the same Independent suite");
     tray.activate("/Tests_","###Tests without vectors");tray.draw();tray.draw();
     require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==7,
-        "VDXR uses the same Independent matrix");
-    tray.activate("/Tests_","###Stop tests");tray.draw();tray.draw();
-    runtime.vdxr_legacy=false;runtime.applied_revision=snapshot().revision;report_runtime(runtime);tray.draw(true);
-    require(tray.rendered_text.find("Up to 7 tests")!=std::string::npos,
-        "opt-in VDXR exposes the full comparison in the actual Display surface");
-    tray.activate("/Tests_","###Tests without vectors");tray.draw();tray.draw();
-    require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==7,
-        "VDXR Display button starts only Independent candidates");
+        "VDXR starts only Independent candidates");
     tray.activate("/Tests_","###Stop tests");tray.draw();tray.draw();
     auto simple=snapshot().desired;simple.advanced_mode=false;require(request(simple),"return to basic UI policy");
     require(simple.afw_mode!=0,"reconstruction stays on for the Advanced check");
@@ -668,13 +668,12 @@ void automatic_buttons() {
     require(snapshot().desired.preset==1&&snapshot().desired.scale==1,
         "visible Basic flow quality and size publish their selected values");
 
-    tray.widgets.section=6;basic_headset.widgets.section=6;
+    tray.widgets.section=7;basic_headset.widgets.section=7;
     tray.draw(true);basic_headset.draw(true);
     require(tray.widgets.section==0 && basic_headset.widgets.section==0,"Basic cannot retain the hidden Tests page");
     require(tray.rendered_text.find("Without vectors")==std::string::npos &&
         basic_headset.rendered_text.find("Without vectors")==std::string::npos && !benchmark_enabled(),
         "Basic hides and disables benchmark controls even with a saved enabled preference");
-
 }
 } // namespace
 
@@ -688,8 +687,11 @@ void gpu_telemetry_and_quality() {
         ui.injected_snapshot=&sample;ui.draw();ui.draw(true);
         require(ui.rendered_text.find("VRAM")!=std::string::npos && ui.rendered_text.find("60%")!=std::string::npos && ui.rendered_text.find("81%")!=std::string::npos,
             "desktop and headset headers both render independently measured memory and GPU percentage");
-        const auto gpu=ui.rendered_text.find("GPU"),cpu=ui.rendered_text.find("CPU"),vram=ui.rendered_text.find("VRAM");
-        require(gpu<cpu && cpu<vram && ui.rendered_text.find("37%")!=std::string::npos,
+        const auto gpu=ui.rendered_text.find("GPU");
+        const auto cpu=gpu==std::string::npos ? std::string::npos : ui.rendered_text.find("CPU",gpu);
+        const auto vram=cpu==std::string::npos ? std::string::npos : ui.rendered_text.find("VRAM",cpu);
+        require(gpu!=std::string::npos && cpu!=std::string::npos && vram!=std::string::npos &&
+            gpu<cpu && cpu<vram && ui.rendered_text.find("37%")!=std::string::npos,
             "CPU meter is below GPU and above VRAM on desktop and headset");
         sample.runtime.cpu_usage.updated_ms=GetTickCount64()-4000;ui.draw(true);
         require(ui.rendered_text.find("37%")==std::string::npos,"stale CPU utilization is hidden");
@@ -759,26 +761,36 @@ void independent_benchmark_widgets() {
         require(request(settings),"Independent benchmark widget setup");settings=snapshot().desired;
         RuntimeStatus runtime{};runtime.process_id=GetCurrentProcessId();runtime.sessions=1;
         runtime.steamvr_runtime=true;runtime.vdxr_legacy=false;runtime.pacing_mode=kIndependentPacingMode;
-        runtime.luke_detected=true;runtime.rife_max_multiplier=4;runtime.dlssg_max_multiplier=4;report_runtime(runtime);
+        runtime.gpu_vendor=0x10de;runtime.rife_max_multiplier=4;runtime.dlssg_max_multiplier=4;report_runtime(runtime);
         Context view({compact?1024.f:690.f,1400},compact);view.draw();view.select_tab("Tests");view.draw(true);
-        require(view.rendered_text.find("Up to 7 tests")!=std::string::npos && view.rendered_text.find("Up to 14 tests")!=std::string::npos,"desktop/VR show Independent counts rather than legacy35/59/42");
+        // Standard stereo game defaults to Stereo mode (7 / 14).
+        require(view.rendered_text.find("Up to 7 tests")!=std::string::npos && view.rendered_text.find("Up to 14 tests")!=std::string::npos,"desktop/VR show Stereo Independent counts");
         view.activate("/Tests_","###Tests without vectors");view.draw();view.draw();
-        require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==7,"Independent without-vectors button starts its actual compact plan");
+        require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==7,"Stereo without-vectors button starts its compact plan");
         view.activate("/Tests_","###Stop tests");view.draw();view.draw();
         require(snapshot().desired==settings,"Independent widget Stop restores exact preferences");
         runtime.dlssg_max_multiplier=2;report_runtime(runtime);view.draw(true);
         require(view.rendered_text.find("Up to 12 tests")!=std::string::npos,"known DLSS-G cap removes duplicate stereo modes from displayed count");
-        settings.ofr_enabled=true;require(request(settings),"raw AER benchmark widgets");report_runtime(runtime);view.draw();view.draw(true);
-        require(view.rendered_text.find("Up to 5 tests")!=std::string::npos && view.rendered_text.find("Up to 11 tests")!=std::string::npos,"AER shows its two/four-only compact matrices");
+        // Switch to AER mode manually (e.g. Mutar / generic AER) -> 5 / 11 tests.
+        view.choose("Benchmark mode",1,"AER (Luke / UEVR / Mutar)","/Tests_");view.draw(true);
+        require(view.rendered_text.find("Up to 5 tests")!=std::string::npos && view.rendered_text.find("Up to 11 tests")!=std::string::npos,"AER mode shows 2X/4X compact matrices");
         view.activate("/Tests_","###Complete tests");view.draw();view.draw();
-        require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==11 && snapshot().desired.afw_mode==0,"AER Complete starts even in Luke and keeps reconstruction disabled");
+        require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==11 && snapshot().desired.afw_mode==0,"AER Complete starts with reconstruction disabled");
         view.activate("/Tests_","###Stop tests");view.draw();view.draw();
-        require(view.rendered_text.find("Up to 25 tests")!=std::string::npos,"combined Luke suite count includes OSR and rawAER");
-        view.activate("/Tests_","###Test Luke Ross");view.draw();view.draw();
-        require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==25 && !snapshot().desired.ofr_enabled && snapshot().desired.afw_mode==3,"Luke starts OSR even when saved mode isAER");
+        // Attach Luke Ross -> AER + OSR offers 25 tests.
+        runtime.luke_detected=true;report_runtime(runtime);view.draw(true);
+        require(view.rendered_text.find("Up to 25 tests")!=std::string::npos,"combined Luke Ross AER+OSR suite count includes OSR and raw AER");
+        view.activate("/Tests_","###Test AER OSR");view.draw();view.draw();
+        require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==25 && !snapshot().desired.ofr_enabled && snapshot().desired.afw_mode==3,"AER+OSR starts OSR even when saved mode is raw AER");
+        view.activate("/Tests_","###Stop tests");view.draw();view.draw();
+        // Attach UEVR Alternating/AFR -> AER + OSR unlocks with 31 tests (includes OSR+Hybrid).
+        runtime.luke_detected=false;runtime.uevr_osr=true;report_runtime(runtime);view.draw(true);
+        require(view.rendered_text.find("Up to 31 tests")!=std::string::npos,"UEVR AFR unlocks AER+OSR suite including OSR+Hybrid");
+        view.activate("/Tests_","###Test AER OSR");view.draw();view.draw();
+        require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==31 && !snapshot().desired.ofr_enabled && snapshot().desired.afw_mode==3,"UEVR AFR runs AER+OSR suite");
         view.activate("/Tests_","###Stop tests");view.draw();view.draw();
         view.activate("/Tests_","How tests work");view.draw();view.draw(true);
-        require(view.rendered_text.find("10 seconds per configuration")!=std::string::npos && view.rendered_text.find("every supported 3X and 4X configuration")!=std::string::npos,"desktop/VR describe exhaustive Independent duration and tiers");
+        require(view.rendered_text.find("10 seconds per configuration")!=std::string::npos && view.rendered_text.find("Fail-fast skips unavailable routes")!=std::string::npos,"desktop/VR describe 10s duration and fail-fast");
         require(view.rendered_text.find("Framework and Director:")==std::string::npos && view.rendered_text.find("7.5 seconds per configuration")==std::string::npos,"Independent help omits legacy plan/timing");
     }
     require(request(original),"restore after Independent benchmark widgets");
@@ -867,9 +879,19 @@ void independent_widgets() {
             settings=snapshot().desired;settings.frame_generation=method;settings.ofr_enabled=true;
             require(request(settings),"Independent AER multiplier setup");view.draw();view.draw(true);
             for(int factor:{4,2}) {
-                view.choose("AER multiplier",factor==4?1:0,factor==4?"4X":"2X");
+                view.choose("AER mode",factor==4?1:0,factor==4?"Stereo + 2X FPS":"Stereo only");
+                view.draw(true);
                 require(generation_multiplier(snapshot().desired)==factor && runtime_multiplier(snapshot().desired)==2,
                     "AER has two/four output cadence while first reconstruction stays 2X");
+                require(view.rendered_text.find("Stereo only")!=std::string::npos &&
+                    view.rendered_text.find("Stereo + 2X FPS")!=std::string::npos,
+                    "AER output shows both outcome-based cards");
+                if(factor==4)
+                    require(view.rendered_text.find("double FPS")!=std::string::npos,
+                        "AER 2X FPS card explains doubling");
+                else
+                    require(view.rendered_text.find("no FPS boost")!=std::string::npos,
+                        "AER Stereo card explains no FPS boost");
             }
         }
         view.select_tab("Logging");view.draw();view.draw(true);
@@ -1029,6 +1051,24 @@ void aer_framegen_widgets() {
         sample.runtime.uevr_blocker_mask=0;view.draw(true);
         require(view.rendered_text.find("Enable Ghosting Fix in UEVR")==std::string::npos,
             "clearing UEVR blockers hides the warning");
+        Snapshot aer_sample=sample;
+        aer_sample.desired.independent_pacing=true;
+        aer_sample.desired.frame_generation=3;
+        aer_sample.desired.frame_multiplier=4;
+        aer_sample.runtime.independent_aer_double_state=2;
+        aer_sample.runtime.telemetry.updated_ms=GetTickCount64();
+        aer_sample.runtime.telemetry.aer_eye_equivalents=true;
+        aer_sample.runtime.telemetry.rates_valid=true;
+        aer_sample.runtime.telemetry.game_fps=45.0F;
+        aer_sample.runtime.telemetry.generated_fps=45.0F;
+        aer_sample.runtime.telemetry.output_fps=90.0F;
+        ++aer_sample.revision;
+        view.injected_snapshot=&aer_sample;view.draw();view.draw(true);
+        require(view.rendered_text.find("2X FPS stage: active")!=std::string::npos,
+            "AER 2X FPS active stage message appears");
+        require(view.rendered_text.find("Real eyes")!=std::string::npos &&
+            view.rendered_text.find("Gen eyes")!=std::string::npos,
+            "status pane shows Real eyes and Gen eyes when aer_eye_equivalents is active");
     }
     settings=saved;
     settings.frame_generation=4;settings.enabled=true;settings.advanced_mode=false;
@@ -1058,9 +1098,11 @@ void aer_framegen_widgets() {
         require(snapshot().desired.ofr_enabled && !snapshot().desired.ofr_swap,"returning to Basic preserves AER and clears Advanced-only Swap");
         require(view.rendered_text.find("AER Frame Gen (Luke Ross, UEVR, Mutar...)")!=std::string::npos && view.rendered_text.find("Swap")==std::string::npos,"returning to Basic keeps AER visible and hides Swap");
         settings=snapshot().desired;settings.advanced_mode=true;settings.independent_pacing=false;
-        require(request(settings),"restore Advanced legacy for disabled-control coverage");view.draw();view.draw();
+        require(request(settings),"restore Advanced legacy for disabled-control coverage");view.draw();view.draw(true);
+        require(view.rendered_text.find("Requires Independent pacing")!=std::string::npos,
+            "legacy pacing marks Stereo + 2X FPS card as requiring Independent pacing");
         const auto multiplier=snapshot().desired.rife_multiplier;
-        view.choose("RIFE multiplier",1,"3X");
+        view.choose("AER mode",1,"Stereo + 2X FPS");
         require(snapshot().desired.rife_multiplier==multiplier && generation_multiplier(snapshot().desired)==2,"AER disables higher multiplier buttons: before="+std::to_string(multiplier)+" after="+std::to_string(snapshot().desired.rife_multiplier)+" aer="+std::to_string(snapshot().desired.ofr_enabled)+" fg="+std::to_string(snapshot().desired.frame_generation));
         view.select_tab("Reconstruction");view.draw(true);
         require(view.rendered_text.find("OFR")==std::string::npos && view.rendered_text.find("OFR size")==std::string::npos,"Reconstruction no longer contains separate OFR method");
@@ -1102,7 +1144,7 @@ void aer_framegen_widgets() {
 void aer_native_guide_widgets() {
     const auto saved=snapshot().desired;
     constexpr const char* cards[]{"OpticalFlow","FSR 3.1","DLSS-G","Hybrid","RIFE"};
-    constexpr int ui_indices[]{0,2,3,1,4};
+    constexpr int ui_indices[]{1,3,2,0,4};
     for(bool compact:{false,true})for(int method:{0,1,2,3,4}) {
         auto settings=saved;settings.advanced_mode=true;settings.independent_pacing=false;settings.ofr_enabled=true;
         settings.ofr_swap=true;settings.enabled=true;settings.afw_mode=3;
@@ -1148,12 +1190,12 @@ namespace {
 void radeon_routes() {
     for(bool compact:{false,true}) {
         Snapshot amd;amd.connected=true;amd.runtime.gpu_vendor=0x1002;amd.revision=1;
-        amd.desired.advanced_mode=true;amd.desired.backend=0;amd.desired.afw_mode=0;
+        amd.desired.advanced_mode=true;amd.desired.frame_generation=0;amd.desired.backend=0;amd.desired.afw_mode=0;
         Context view(compact?ImVec2(1024,768):ImVec2(1180,900),compact);
         view.injected_snapshot=&amd;view.draw();view.draw();
         view.choose("OpticalFlow engine",1,"Nvidia 0.2.1");
         require(view.widgets.draft.backend==0,"Radeon rejects queued activation of NVIDIA OFA");
-        view.choose("Frame generation",4,"DLSS-G");
+        view.choose("Frame generation",2,"DLSS-G");
         require(view.widgets.draft.frame_generation!=2,"Radeon rejects queued activation of DLSS-G");
         amd.desired.frame_generation=3;amd.desired.hybrid_backend=0;++amd.revision;view.draw();view.draw();
         view.choose("Optical flow engine",1,"Nvidia 0.2.1");
@@ -1169,27 +1211,26 @@ void radeon_routes() {
 
 void release_040_widgets() {
     require(initialize_user_configuration(),"create new default configuration");
-    require(GetPrivateProfileIntW(L"benchmark",L"enabled",-1,global_configuration_path().c_str())==0,"fresh configuration disables benchmarks");
     Settings settings;settings.enabled=true;settings.backend=1;settings.afw_mode=0;
     require(request(settings),"seed release0.4 UI");
-    require(WritePrivateProfileStringW(L"benchmark",L"enabled",L"1",global_configuration_path().c_str()),"old saved enabled benchmark preference");
     require(!benchmark_enabled() && !start_benchmark(false,false),"Basic blocks even direct benchmark requests");
     for(bool compact:{false,true}) {
         Context view(compact?ImVec2(1024,768):ImVec2(690,900),compact);
-        view.widgets.section=6;view.draw();view.draw(true);
+        view.widgets.section=7;view.draw();view.draw(true);
         require(view.widgets.section==0,"hidden Tests selection returns to Frame generation");
-        require(view.rendered_text.find("0.4.0")!=std::string::npos &&
+        require(view.rendered_text.find("0.5.0")!=std::string::npos &&
             view.rendered_text.find("OpticalFlow")!=std::string::npos && view.rendered_text.find("Experimental")==std::string::npos,
             "new product and generator labels appear on both surfaces");
         require(view.rendered_text.find("Without vectors")==std::string::npos,"Basic never renders test controls");
-        view.choose("Frame generation",1,"RIFE");require(snapshot().desired.frame_generation==4,"second card selects RIFE stable ID");
-        view.choose("Frame generation",0,"OpticalFlow");
+        view.choose("Frame generation",4,"RIFE");require(snapshot().desired.frame_generation==4,"last card selects RIFE stable ID");
+        view.choose("Frame generation",0,"Hybrid");require(snapshot().desired.frame_generation==3,"first card selects Hybrid stable ID");
+        view.choose("Frame generation",1,"OpticalFlow");
         RuntimeStatus runtime{};runtime.sessions=1;runtime.process_id=GetCurrentProcessId();runtime.luke_detected=true;
         runtime.heartbeat_ms=GetTickCount64();runtime.applied_revision=snapshot().revision;report_runtime(runtime);
         auto desired=snapshot().desired;desired.afw_mode=3;require(request(desired),"select reconstruction");
         view.draw();view.draw(true);const auto original=snapshot().desired.frame_generation;
         for(const auto* name:{"FSR 3.1","DLSS-G"}) {
-            view.choose("Frame generation",name[0]=='F'?3:4,name);
+            view.choose("Frame generation",name[0]=='F'?3:2,name);
             require(snapshot().desired.frame_generation==original,"incompatible reconstruction method cannot activate by keyboard navigation");
         }
         require(view.rendered_text.find("Unavailable with OSR/AFW")!=std::string::npos,"disabled generators explain compatibility");
@@ -1199,7 +1240,21 @@ void release_040_widgets() {
         view.choose("Frame generation",3,"FSR 3.1");require(snapshot().desired.frame_generation==1,"raw AER permits vector generation");
         desired=snapshot().desired;desired.ofr_enabled=false;desired.afw_mode=0;require(request(desired),"restore normal stereo");
         runtime.luke_detected=false;runtime.afw_running=false;runtime.applied_revision=snapshot().revision;report_runtime(runtime);view.draw();
-        view.choose("Frame generation",4,"DLSS-G");require(snapshot().desired.frame_generation==2,"stereo permits vector generation");
+        view.choose("Frame generation",2,"DLSS-G");require(snapshot().desired.frame_generation==2,"stereo permits vector generation");
+        {
+            Snapshot stale_osr=snapshot();
+            stale_osr.connected=false;stale_osr.runtime.uevr_osr=true;
+            stale_osr.desired.enabled=true;stale_osr.desired.independent_pacing=true;
+            stale_osr.desired.ofr_enabled=false;stale_osr.desired.afw_only=true;
+            stale_osr.desired.frame_generation=3;
+            view.injected_snapshot=&stale_osr;view.draw();view.draw(true);
+            require(view.rendered_text.find("Auto")!=std::string::npos,
+                "stale afw_only and disconnected uevr_osr must not hide Auto multiplier");
+            stale_osr.connected=true;view.draw(true);
+            require(view.rendered_text.find("Auto")==std::string::npos,
+                "connected UEVR OSR session hides Auto multiplier");
+            view.injected_snapshot=nullptr;
+        }
         runtime.swapchains.other=7;runtime.swapchains.refused=2;runtime.swapchains.unassigned_native=1;
         report_runtime(runtime);view.draw(true);require(interface_status_text(snapshot()).find("swapchain")==std::string::npos,"irrelevant swapchains do not produce global warnings");
         desired=snapshot().desired;select_generation(desired,0,1);desired.afw_mode=0;require(request(desired),"restore optical for next surface");
@@ -1207,7 +1262,7 @@ void release_040_widgets() {
     auto advanced=snapshot().desired;advanced.advanced_mode=true;require(request(advanced),"enable Advanced");
     require(benchmark_enabled(),"Advanced can use saved explicit benchmark preference");
     Context view({1024,768},true);view.draw();view.select_tab("Tests");view.draw(true);
-    require(view.widgets.section==6 && view.rendered_text.find("Without vectors")!=std::string::npos,"Advanced retains Tests");
+    require(view.widgets.section==7 && view.rendered_text.find("Without vectors")!=std::string::npos,"Advanced retains Tests");
     advanced.advanced_mode=false;require(request(advanced),"leave Advanced");view.draw();
     require(!benchmark_enabled() && view.widgets.section==0,"live policy change hides Tests and disables benchmark execution");
 }

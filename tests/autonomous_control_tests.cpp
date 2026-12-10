@@ -96,6 +96,20 @@ void codec() {
             "AER effective cap retains stored ordinary multiplier preferences");
     }
     require(!desired.nr_second_pass,"second Neural Rendering pass defaults off");
+    require(desired.nr_inject_point==2 && !desired.nr_before_sr,
+        "factory Neural Rendering stage defaults to Post-tonemap");
+    require(xrfg::autonomous::parse_settings("").nr_inject_point==2 &&
+        xrfg::autonomous::parse_settings("[ofxr]\nnr_enabled=1\n").nr_inject_point==2,
+        "profiles without explicit stage default to Post-tonemap");
+    require(xrfg::autonomous::parse_settings("[ofxr]\nnr_before_sr=1\n").nr_inject_point==0 &&
+        xrfg::autonomous::parse_settings("[ofxr]\nnr_before_sr=0\n").nr_inject_point==1,
+        "legacy profiles with nr_before_sr preserve Before/After SR placement");
+    for(int stage:{0,1,2}) {
+        auto s=desired;s.nr_inject_point=stage;s.nr_before_sr=(stage==0);
+        const auto restored=xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(s));
+        require(restored.nr_inject_point==stage && restored.nr_before_sr==(stage==0),
+            "all three NR injection stages persist cleanly");
+    }
     require(!xrfg::autonomous::parse_settings("[ofxr]\nnr_enabled=1\n").nr_second_pass,
         "existing profiles retain one Neural Rendering pass");
     auto second_pass=desired;second_pass.nr_second_pass=true;
@@ -170,7 +184,7 @@ void codec() {
     invalid_cap.pacing_buffer=-1;
     require(xrfg::autonomous::sanitize(invalid_cap).pacing_buffer==0,"negative cap clamps to None");
     require(desired.benchmark_auto_pick,"automatic benchmark choice defaults on");
-    require(!desired.status_json,"status export defaults off");
+    require(desired.status_json,"status export defaults on");
     auto hidden_counter=desired;hidden_counter.overlay_enabled=false;hidden_counter.overlay_position=5;
     const auto counter_saved=xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(hidden_counter));
     require(!counter_saved.overlay_enabled && counter_saved.overlay_position==5,"hidden counter retains its selected type across restart");
@@ -181,11 +195,13 @@ void codec() {
     const auto counter_merged=xrfg::autonomous::merge_changes(other_counter,desired,visibility_only);
     require(!counter_merged.overlay_enabled && counter_merged.overlay_position==3,
         "visibility toggle preserves a concurrent counter type edit");
-    auto exported=desired;exported.status_json=true;
-    require(xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(exported)).status_json,"status exporter setting roundtrips in game profile");
+    auto unexported=desired;unexported.status_json=false;
+    require(!xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(unexported)).status_json,"status exporter opt-out roundtrips in game profile");
+    require(xrfg::autonomous::parse_settings("[ofxr]\nstatus_json=0\nhybrid_flow_revision=1\n").status_json,"pre-v1281 profile migrates status exporter to default on once");
+    require(!xrfg::autonomous::parse_settings("[ofxr]\nstatus_json=0\nstatus_json_default_revision=1\n").status_json,"post-migration status exporter opt-out stays off");
     auto concurrent_export=desired;concurrent_export.nr_enabled=true;
-    const auto merged_export=xrfg::autonomous::merge_changes(concurrent_export,desired,exported);
-    require(merged_export.status_json&&merged_export.nr_enabled,"export edit preserves concurrent generation settings");
+    const auto merged_export=xrfg::autonomous::merge_changes(concurrent_export,desired,unexported);
+    require(!merged_export.status_json&&merged_export.nr_enabled,"export edit preserves concurrent generation settings");
     auto automatic=desired;automatic.benchmark_auto_pick=true;
     require(xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(automatic)).benchmark_auto_pick,
         "automatic benchmark preference roundtrips in the existing game INI");
@@ -317,7 +333,7 @@ void codec() {
 void basic_defaults_policy() {
     using namespace xrfg::autonomous;
     Settings dirty;dirty.advanced_mode=true;dirty.profiles_initialized=true;
-    dirty.pacing_mode=2;dirty.motion_vectors=1;dirty.preset=0;dirty.scale=3;dirty.backward=true;
+    dirty.frame_generation=0;dirty.backend=2;dirty.pacing_mode=2;dirty.motion_vectors=1;dirty.preset=0;dirty.scale=3;dirty.backward=true;
     dirty.rife_model=2;dirty.r19_camera=true;dirty.afw_mode=2;dirty.afw_debug=true;
     dirty.afw_clear_before_warping=true;dirty.afw_ignore_motion_threshold=9;
     dirty.afw_depth_dilate_mode=2;dirty.afw_shading_rate=4;
@@ -326,9 +342,10 @@ void basic_defaults_policy() {
     dirty.lower_vram=1;dirty.nr_enabled=true;dirty.nr_colour_strength=.3F;dirty.nr_debug_view=2;
     for(auto& route:dirty.generation_profiles){route.preset=2;route.scale=3;route.backward=true;route.motion_vectors=1;}
     const auto advanced=sanitize(dirty);
-    require(advanced.preset==0&&advanced.scale==3&&advanced.backward&&advanced.afw_debug&&advanced.afw_mode==2,
-        "Advanced retains editable optical and reconstruction settings");
+    require(advanced.preset==0&&advanced.scale==3&&advanced.backward&&advanced.afw_debug&&advanced.afw_mode==2&&advanced.nr_debug_view==2,
+        "Advanced retains editable optical, reconstruction, and NR inspect settings");
     dirty.advanced_mode=false;const auto basic=sanitize(dirty);const Settings defaults;
+    require(defaults.nr_debug_view==0, "NR Inspect defaults to Off");
     require(basic.preset==0&&basic.scale==3&&!basic.backward&&!basic.motion_vectors,
         "Basic retains visible Slow/size and resets hidden backward/native controls");
     require(basic.afw_mode==3&&!basic.afw_debug&&!basic.afw_clear_before_warping&&
@@ -336,35 +353,37 @@ void basic_defaults_policy() {
         basic.afw_depth_dilate_mode==0&&basic.afw_shading_rate==0&&!basic.luke_advanced,
         "Basic resets every hidden reconstruction sub-control");
     require(!basic.r19_camera&&basic.pacing_mode==1&&basic.rife_model==3&&
-        basic.luke_osr_cover==0&&basic.luke_osr_trim==0&&basic.luke_osr_fill==2,
-        "Basic resets hidden experimental, model, pacing and retired band choices");
+        basic.luke_osr_cover==0&&basic.luke_osr_trim==0&&basic.luke_osr_fill==2&&basic.nr_debug_view==0,
+        "Basic resets hidden experimental, model, pacing, NR inspect, and retired band choices");
     require(basic.rife_resolution==25&&basic.rife_multiplier==3&&basic.increase_buffer&&
-        basic.lower_vram==1&&basic.nr_enabled&&basic.nr_colour_strength==.3F&&basic.nr_debug_view==2,
+        basic.lower_vram==1&&basic.nr_enabled&&basic.nr_colour_strength==.3F,
         "Basic retains controls still visible in normal mode");
     for(unsigned i=0;i<basic.generation_profiles.size();++i) {
         const auto& route=basic.generation_profiles[i];
-        require(route.preset==(i==2?0:1)&&route.scale==(i==7?5:(i<4||i==6)?3:2)&&!route.backward,
+        require(route.preset==(i==2?0:1)&&route.scale==(i==7?5:3)&&!route.backward,
             "inactive engine profiles cannot restore hidden nondefault flow settings");
         require(route.motion_vectors==(i>=4&&i<=6?1:0),"required native guides remain enabled only on their routes");
     }
     require(parse_settings(serialize_settings(dirty))==basic,"saved Basic profile uses the enforced defaults");
-    const auto old=parse_settings("[ofxr]\npreset=2\nscale=3\nbackward=1\n");
+    const auto old=parse_settings("[ofxr]\nframe_generation=0\npreset=2\nscale=3\nbackward=1\n");
     require(old.preset==1&&old.scale==3&&!old.backward,
         "saved hidden Fast/backward normalize to Medium/Off while visible size survives");
     dirty.afw_mode=0;dirty.pacing_mode=0;auto off=sanitize(dirty);
     require(off.afw_mode==0&&off.pacing_mode==0,"Basic preserves visible reconstruction Off and Framework choices");
     for(int mode:{0,1,2,3,4}) {
         auto selected=dirty;select_generation(selected,mode,2);
-        require(selected.preset==(mode==0?0:1)&&!selected.backward&&selected.scale==(mode==4?5:(mode==0||mode==3)?3:2),
+        require(selected.preset==(mode==0?0:1)&&!selected.backward&&selected.scale==(mode==4?5:3),
             "changing engine in Basic cannot resurrect inactive tuning");
         require(selected.motion_vectors==(mode>0&&mode<4?1:0),"FSR/DLSS-G/Hybrid retain required native vectors");
     }
 }
 void route_profiles() {
     using namespace xrfg::autonomous;
-    require(generation_ui_index(0)==0 && generation_ui_index(4)==1 && generation_ui_index(3)==2 && generation_ui_index(1)==3 && generation_ui_index(2)==4,
-        "Hybrid UI order preserves existing persisted generator IDs");
-    require(generation_from_ui(1)==4 && generation_from_ui(2)==3 && generation_from_ui(3)==1 && generation_from_ui(4)==2,"UI selection maps to stable route IDs");
+    require(Settings{}.frame_generation==3 && Settings{}.motion_vectors==1 && Settings{}.backend==0 && Settings{}.hybrid_backend==0 && Settings{}.scale==3 && parse_settings("").frame_generation==3 && parse_settings("").backend==0 && parse_settings("").scale==3,
+        "Hybrid with FidelityFX and 25% optical flow resolution is the default");
+    require(generation_ui_index(3)==0 && generation_ui_index(0)==1 && generation_ui_index(2)==2 && generation_ui_index(1)==3 && generation_ui_index(4)==4,
+        "Hybrid-first UI order preserves existing persisted generator IDs");
+    require(generation_from_ui(0)==3 && generation_from_ui(1)==0 && generation_from_ui(2)==2 && generation_from_ui(3)==1 && generation_from_ui(4)==4,"UI selection maps to stable route IDs");
     Settings hybrid;hybrid.advanced_mode=true;select_generation(hybrid,0,2);hybrid.scale=0;hybrid.motion_vectors=0;hybrid=sanitize(hybrid);
     select_generation(hybrid,3,2);hybrid.scale=1;hybrid.lower_vram=1;hybrid.hybrid_backend=1;hybrid=sanitize(hybrid);
     select_generation(hybrid,1,2);hybrid.native_scale=42;hybrid=sanitize(hybrid);
@@ -374,8 +393,8 @@ void route_profiles() {
     hybrid.hybrid_backend=3;hybrid=sanitize(hybrid);
     require(hybrid.hybrid_backend==2,"Hybrid never takes the 0.2.13 pacing route");
     Settings fresh;select_generation(fresh,3,0);
-    require(fresh.scale==2,"Basic Hybrid flow resolution defaults to50 percent");
-    auto older=parse_settings("[ofxr]\nframe_generation=3\nscale=2\n[route.hybrid]\nscale=2\n[route.ofxr_new]\nscale=1\n");
+    require(fresh.scale==3,"Basic Hybrid flow resolution defaults to 25 percent");
+    auto older=parse_settings("[ofxr]\nframe_generation=3\nscale=2\nhybrid_flow_revision=1\n[route.hybrid]\nscale=2\n[route.ofxr_new]\nscale=1\n");
     require(older.scale==2 && older.generation_profiles[6].scale==2 && older.generation_profiles[2].scale==1,
         "Basic retains visible Hybrid and inactive optical flow size choices");
     older.scale=2;older=parse_settings(serialize_settings(older));
@@ -399,13 +418,31 @@ void route_profiles() {
         "the UI's Depth search change survives the merge into the saved settings");
     require(!Settings{}.hybrid_hud_fix && !parse_settings("[ofxr]\nframe_generation=3\n").hybrid_hud_fix,
         "Hybrid's HUD fix is off by default, also for profiles saved before it");
-    Settings hud;select_generation(hud,3,0);hud.hybrid_hud_fix=true;
-    require(parse_settings(serialize_settings(hud)).hybrid_hud_fix,"Hybrid's HUD fix on is saved");
-    Settings hud_edited=depth;hud_edited.hybrid_hud_fix=true;
-    require(merge_changes(depth,depth,hud_edited).hybrid_hud_fix,
-        "the UI's HUD fix change survives the merge into the saved settings");
-    Settings dlssg;select_generation(dlssg,2,0);dlssg.triple_frame_gen=true;dlssg=sanitize(dlssg);
-    require(runtime_multiplier(dlssg)==2 && generation_multiplier(dlssg)==3,"DLSS-G 3X stays on triple_frame_gen");
+    require(Settings{}.hybrid_hud_strength == 50 && Settings{}.hybrid_hud_margin == 1,
+        "Hybrid HUD tuning defaults to 50% strength and Balanced (1) edge margin");
+    require(parse_settings("[ofxr]\nframe_generation=3\n").hybrid_hud_strength == 50 &&
+            parse_settings("[ofxr]\nframe_generation=3\n").hybrid_hud_margin == 1,
+        "legacy profiles default Hybrid HUD tuning to 50% / Balanced");
+    Settings hud;select_generation(hud,3,0);hud.hybrid_hud_fix=true;hud.hybrid_hud_strength=85;hud.hybrid_hud_margin=3;
+    const Settings hud_rt = parse_settings(serialize_settings(hud));
+    require(hud_rt.hybrid_hud_fix && hud_rt.hybrid_hud_strength == 85 && hud_rt.hybrid_hud_margin == 3,
+        "Hybrid's HUD fix and tuning controls round-trip through INI");
+    Settings hud_clamped = hud; hud_clamped.hybrid_hud_strength = 180; hud_clamped.hybrid_hud_margin = 9;
+    hud_clamped = sanitize(hud_clamped);
+    require(hud_clamped.hybrid_hud_strength == 100 && hud_clamped.hybrid_hud_margin == 3,
+        "Hybrid HUD tuning clamps upper bounds");
+    hud_clamped.hybrid_hud_strength = -15; hud_clamped.hybrid_hud_margin = -2;
+    hud_clamped = sanitize(hud_clamped);
+    require(hud_clamped.hybrid_hud_strength == 0 && hud_clamped.hybrid_hud_margin == 0,
+        "Hybrid HUD tuning clamps lower bounds");
+    Settings hud_edited=depth;hud_edited.hybrid_hud_fix=true;hud_edited.hybrid_hud_strength=75;hud_edited.hybrid_hud_margin=2;
+    const Settings hud_merged = merge_changes(depth,depth,hud_edited);
+    require(hud_merged.hybrid_hud_fix && hud_merged.hybrid_hud_strength == 75 && hud_merged.hybrid_hud_margin == 2,
+        "the UI's HUD fix and tuning changes survive the merge into the saved settings");
+    Settings dlssg;dlssg.advanced_mode=true;dlssg.independent_pacing=false;select_generation(dlssg,2,0);dlssg.triple_frame_gen=true;dlssg=sanitize(dlssg);
+    require(runtime_multiplier(dlssg)==2 && generation_multiplier(dlssg)==3,"Serial DLSS-G 3X stays on triple_frame_gen");
+    dlssg.independent_pacing=true;dlssg=sanitize(dlssg);
+    require(runtime_multiplier(dlssg)==3 && generation_multiplier(dlssg)==3,"Independent DLSS-G 3X reaches the layer as 3");
     dlssg.frame_multiplier=4;dlssg.triple_frame_gen=false;dlssg=parse_settings(serialize_settings(dlssg));
     require(dlssg.triple_frame_gen && runtime_multiplier(dlssg)==4 && generation_multiplier(dlssg)==4,
         "DLSS-G 4X holds 3X's switch on and reaches the layer as 4");
@@ -500,8 +537,8 @@ void route_profiles() {
     select_generation(merged, 0, 3);
     require(!merged.triple_frame_gen && merged.lower_vram,
         "stale headset edits remain attached to the original DJ profile");
-    const auto hostile = parse_settings("[ofxr]\nAdvancedMode=1\nbackend=3\n[route.ofxr_djules]\nmotion_vectors=77\npreset=-99\nscale=nan\nnative_scale=999\n[route.dlssg]\nmotion_vectors=0\nnative_scale=-9\n");
-    require(hostile.motion_vectors == 1 && hostile.preset == 0 && hostile.scale == 2 &&
+    const auto hostile = parse_settings("[ofxr]\nAdvancedMode=1\nframe_generation=0\nbackend=3\n[route.ofxr_djules]\nmotion_vectors=77\npreset=-99\nscale=nan\nnative_scale=999\n[route.dlssg]\nmotion_vectors=0\nnative_scale=-9\n");
+    require(hostile.motion_vectors == 1 && hostile.preset == 0 && hostile.scale == 3 &&
         hostile.native_scale == 100 && hostile.generation_profiles[5].motion_vectors == 1 &&
         hostile.generation_profiles[5].native_scale == 25,
         "active and inactive route sections reject nonfinite values and clamp ranges");

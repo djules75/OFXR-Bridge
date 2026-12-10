@@ -115,6 +115,120 @@ static void physical_clock_lock_tests() {
  }
  std::puts("PHYSICAL_CLOCK_LOCK post-VSync recovery and 10k-frame crystal drift lock PASS");
 }
+static void wait_boundary_phase_lock_tests() {
+ for(const std::int64_t p:{6'944'444LL,11'111'111LL,13'888'888LL}) {
+  const auto max_step=std::min<std::int64_t>(100'000,p/128);
+  const auto post_margin=std::min<std::int64_t>(500'000,p/24);
+  constexpr std::int64_t base=20'000'000'000LL;
+  // 1. Fewer than 3 blocking samples, sub-threshold (<750us) OS jitter, and
+  // blocking-Wait runtimes (>= P/2) must NOT slew the grid.
+  {
+   xrfg::IndependentDeliveryClock grid;
+   grid.claim(base,p);grid.finish(base);
+   grid.observe_wait_boundary(base,base+1'500'000,p);
+   grid.observe_wait_boundary(base+p,base+p+1'500'000,p);
+   check(grid.sync_wait_boundary(base+2*p,p)==0);
+   for(int i=1;i<=5;++i)grid.observe_wait_boundary(base+i*p,base+i*p+600'000,p);
+   check(grid.sync_wait_boundary(base+6*p,p)==0);
+   // Blocking-Wait runtime (>= P/2): ignored even on repeated samples.
+   for(int i=1;i<=5;++i)grid.observe_wait_boundary(base+i*p,base+i*p+p*3/4,p);
+   check(grid.sync_wait_boundary(base+6*p,p)==0);
+  }
+  // 2. VDXR-style straddling (alternating 0ms and 1..3.5ms blocking wakeups)
+  // must latch the outer edge, slew forward monotonically past tick + margin,
+  // and settle cleanly with 0 blocking frames.
+  {
+   xrfg::IndependentDeliveryClock grid;
+   grid.claim(base,p);grid.finish(base);
+   const std::int64_t tick_offset=std::min<std::int64_t>(3'200'000,p*3/8);
+   std::int64_t prev=base;
+   int blocked_after_settle=0;
+   for(int i=1;i<=160;++i) {
+    const auto step=grid.sync_wait_boundary(prev+p,p);
+    check(step>=0 && step<=max_step);
+    const auto t=grid.claim(prev+1,p);
+    check(t-prev>=p/2+grid.lead());
+    const auto tick=base+i*p+tick_offset+(i%3==0?400'000:0);
+    // Blocking occurs when t arrives before tick (like VDXR).
+    const auto w_enter=t;
+    const auto w_leave=(w_enter<tick && (i%2==0 || i<=5))?tick:(w_enter+20'000);
+    if(i>90 && w_leave-w_enter>=750'000)++blocked_after_settle;
+    grid.observe_wait_boundary(w_enter,w_leave,p);
+    grid.finish(t);
+    prev=t;
+   }
+   check(blocked_after_settle==0);
+   // Verify target cleared outer tick + post_margin (within deadband + outer jitter).
+   const auto outer_tick=base+161*p+tick_offset+400'000;
+   auto ahead=(grid.target()-outer_tick)%p;
+   if(ahead>p*3/4)ahead-=p;
+   else if(ahead<=-p/4)ahead+=p;
+   check(ahead>=post_margin-200'000 && ahead<=post_margin+500'000);
+  }
+  // 2b. Settle resets block count and enforces a 1.5s cooldown against
+  // isolated post-slew hits before re-arming only on 3 new hits within 1s.
+  {
+   xrfg::IndependentDeliveryClock grid;
+   grid.claim(base,p);grid.finish(base);
+   for(int i=1;i<=3;++i) {
+    const auto t=grid.claim(base+(i-1)*p+1,p);
+    grid.observe_wait_boundary(t,t+1'500'000,p);
+    grid.finish(t);
+   }
+   std::int64_t at=base+4*p;
+   int slews=0;
+   for(int i=0;i<100;++i) {
+    const auto step=grid.sync_wait_boundary(at,p);
+    if(step>0){++slews;at+=p;}
+    else break;
+   }
+   check(slews>0);
+   const std::int64_t settled_at=at;
+   // Inside 1.5s cooldown: 4 blocking samples must NOT trigger a slew.
+   for(int i=1;i<=4;++i) {
+    const auto enter=grid.claim(settled_at+i*p,p);
+    grid.observe_wait_boundary(enter,enter+1'500'000,p);
+    grid.finish(enter);
+    check(grid.sync_wait_boundary(enter+p,p)==0);
+   }
+   // Past 1.5s cooldown: first 2 hits still stay quiet (count was reset),
+   // and the 3rd blocking sample within 1s re-arms a bounded positive slew.
+   const auto a1=grid.claim(settled_at+2'000'000'000LL,p);
+   grid.observe_wait_boundary(a1,a1+1'500'000,p);
+   grid.finish(a1);
+   check(grid.sync_wait_boundary(a1+p,p)==0);
+   const auto a2=grid.claim(a1+1,p);
+   grid.observe_wait_boundary(a2,a2+1'500'000,p);
+   grid.finish(a2);
+   check(grid.sync_wait_boundary(a2+p,p)==0);
+   const auto a3=grid.claim(a2+1,p);
+   grid.observe_wait_boundary(a3,a3+1'500'000,p);
+   grid.finish(a3);
+   const auto rearmed=grid.sync_wait_boundary(a3+p,p);
+   check(rearmed>0 && rearmed<=max_step);
+  }
+  // 3. Smooth anchor offset attenuates +/-3.6ms wait-bounce sawtooth while
+  // snapping immediately on real multi-frame discontinuities (> P).
+  {
+   const std::int64_t nominal=48'000'000;
+   std::int64_t off=xrfg::smooth_independent_anchor_offset(0,nominal,p,false);
+   check(off==nominal);
+   std::int64_t max_step_diff=0;
+   for(int i=0;i<40;++i) {
+    const auto raw=(i%2==0)?nominal:(nominal-3'600'000);
+    const auto next=xrfg::smooth_independent_anchor_offset(off,raw,p,true);
+    const auto d=next>=off?next-off:off-next;
+    max_step_diff=std::max(max_step_diff,d);
+    off=next;
+   }
+   check(max_step_diff<=500'000); // attenuated from 3.6ms to <= 0.5ms
+   // Large jump (> P, e.g. pause/recenter) snaps immediately.
+   const auto jumped=xrfg::smooth_independent_anchor_offset(off,off+p*2,p,true);
+   check(jumped==off+p*2);
+  }
+ }
+ std::puts("WAIT_BOUNDARY_PHASE_LOCK debounce, VDXR straddle escape, and anchor smoothing PASS");
+}
 static void osr_binding_reserve_tests() {
  const std::int64_t p=11'111'111,due=1'000'000'000;
  xrfg::IndependentDeliveryReserve precise,legacy;
@@ -253,9 +367,339 @@ static void physical_replay_cutoff_tests() {
  std::puts("PHYSICAL_REPLAY_CUTOFF 72/90/120Hz full-rate heartbeat cadence and compositor margin PASS");
 }
 
+static void dynamic_jitter_cushion_tests() {
+ for(const std::int64_t p:{8'333'333LL,11'111'111LL,13'888'889LL}) {
+  const auto base_target=p/2+2'000'000;
+  constexpr std::int64_t base=5'000'000'000LL;
+  constexpr unsigned divisor=3;
+  // 1. Steady delivery & single isolated glitch (even spanning adjacent frames
+  //    <500ms apart, e.g. hitch + refill) keep cushion at 0.
+  {
+   xrfg::IndependentSourcePhase phase;
+   auto now=base;
+   std::uint64_t delivered=0,starved=0,idle=0;
+   for(unsigned i=0;i<80;++i) {
+    now+=divisor*p;delivered+=divisor;
+    if(i==45)++idle; // hitch frame
+    if(i==46)++starved; // immediate refill frame (<500ms after hitch)
+    if(i==47)++starved; // still within 500ms of hitch -> collapsed into 1 glitch
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-(base_target+p/8),entered,-1,entered-base_target,entered-(base_target+p/8)};
+    const auto step=phase.observe(now,p,divisor,1,base_target,delivered,0,idle,false,&head,true,starved,1);
+    check(step==0 && phase.cushion()==0);
+   }
+  }
+  // 2. Startup / low-rate idles (pid32000 regression) & loading pauses do not raise cushion.
+  {
+   xrfg::IndependentSourcePhase phase;
+   auto now=base;
+   std::uint64_t delivered=0,idle=0,starved=0;
+   for(unsigned i=0;i<40;++i) {
+    now+=divisor*p;delivered+=1;++idle;++starved; // startup below full rate
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-500'000,entered,-1,entered-500'000,entered-500'000};
+    check(phase.observe(now,p,divisor,0,0,delivered,0,idle,false,&head,true,starved,0)==0);
+    check(phase.cushion()==0);
+   }
+   // Loading freeze after warmup resets healthy gate.
+   for(unsigned i=0;i<static_cast<unsigned>(1'500'000'000LL/(divisor*p));++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-base_target,entered,-1,entered-base_target,entered-base_target};
+    phase.observe(now,p,divisor,1,base_target,delivered,0,idle,false,&head,true,starved,1);
+   }
+   now+=divisor*p*10;++idle;
+   xrfg::IndependentPairHead head{now-p/4,now-p/4-base_target,now-p/4,-1,now-p/4-base_target,now-p/4-base_target};
+   phase.observe(now,p,divisor,0,0,delivered,0,idle,false,&head,true,starved,0);
+   now+=divisor*p;delivered+=divisor;++idle;
+   phase.observe(now,p,divisor,0,0,delivered,0,idle,false,&head,true,starved,0);
+   check(phase.cushion()==0);
+  }
+  // 3. Repeated consumer starvation after >=1s steady full-rate warmup raises
+  //    cushion by +1P, advances smoothly (hard-capped <= 1P, vetoed when
+  //    pending >= divisor, immune to Pimax prepared_at cap), holds while spikes
+  //    dip below base_target, and decays cleanly back to 0 after 20s calm.
+  {
+   xrfg::IndependentSourcePhase phase;
+   xrfg::IndependentSourceClock clock;
+   auto now=base;
+   clock.claim(now,p,divisor);
+   std::uint64_t delivered=0,starved=0;
+   std::int64_t lead=base_target;
+   // Warm up 1.5s at steady full rate so session is past startup.
+   for(unsigned i=0;i<static_cast<unsigned>(1'500'000'000LL/(divisor*p));++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-lead,entered,-1,entered-lead,entered-lead};
+    check(phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&head,true,starved,1)==0);
+   }
+   // Helper: inject two distinct glitches separated by >= 600ms.
+   const auto inject_two_glitches=[&](std::int64_t gap_ns) {
+    for(unsigned s=0;s<2;++s) {
+     if(s>0) {
+      const auto gap_ticks=static_cast<unsigned>((gap_ns+divisor*p-1)/(divisor*p));
+      for(unsigned k=0;k<gap_ticks;++k) {
+       now+=divisor*p;delivered+=divisor;
+       const auto entered=now-p/4;
+       const auto copy_age=std::min(lead,p);
+       const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-lead};
+       phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&head,true,starved,1);
+      }
+     }
+     now+=divisor*p;delivered+=divisor;++starved;
+     const auto entered=now-p/4;
+     const xrfg::IndependentPairHead head{entered,entered-500'000,entered,-1,entered-500'000,entered-500'000};
+     check(phase.observe(now,p,divisor,1,500'000,delivered,0,0,false,&head,true,starved,1)==0);
+    }
+   };
+   // Two distinct starved glitches >=500ms apart within 6s engage +1P cushion.
+   inject_two_glitches(600'000'000LL);
+   check(phase.cushion()==p);
+   // Pending >= divisor + cushion_slots must veto advance even when age is below target.
+   for(unsigned i=0;i<10;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-lead,entered,-1,entered-lead,entered-lead};
+    check(phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&head,true,starved,divisor+1)==0);
+   }
+   // Proactive advance smoothly builds +1P of lead, even when copy_ready
+   // (prepared_at) stays capped at 1P like Pimax shared-sink.
+   std::int64_t total_advance=0;
+   for(unsigned i=0;i<30;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto copy_age=std::min(lead,p); // Pimax prepared_at ceiling
+    const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-lead};
+    const auto step=phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&head,true,starved,1);
+    check(step<=0 && -step<=p/2);
+    if(step<0) {
+     clock.advance(-step,now);
+     lead+=-step;
+     total_advance+=-step;
+    }
+   }
+   check(total_advance>p/2 && total_advance<=p && lead>=base_target+p-p/4 && lead<=base_target+p);
+   check(phase.cushion()==p);
+   // While cushion > 0, ordinary +0.35P jitter above target must NOT trigger
+   // premature 113500 trimming (deadband is +P/2 while cushioned).
+   for(unsigned i=0;i<10;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto jitter_age=base_target+p+p*35/100;
+    const auto copy_age=std::min(jitter_age,p);
+    const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-jitter_age};
+    check(phase.observe(now,p,divisor,1,jitter_age,delivered,0,0,false,&head,true,starved,1)==0);
+   }
+   // Periodic spikes dipping into the cushion (age < base_target, zero starvation)
+   // keep the cushion engaged over 30s without oscillating or advancing again.
+   for(unsigned i=0;i<static_cast<unsigned>(30'000'000'000LL/(divisor*p));++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto sample_age=(i%100==50)?(base_target-2'000'000):lead;
+    const auto copy_age=std::min(sample_age,p);
+    const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-sample_age};
+    const auto step=phase.observe(now,p,divisor,1,sample_age,delivered,0,0,false,&head,true,starved,1);
+    check(step==0);
+    check(phase.cushion()==p);
+   }
+   // Recurring disturbances while already at 1P (past 4s cooldown) escalate to 2P,
+   // advance smoothly up to 2P, rebuild after a mid-flight freeze drains the
+   // buffer (pid18808 t=53s regression), hold while spikes dip below base_target + 1P,
+   // and then shrink asymmetrically (2P -> 1P in 6s, 1P -> 0 in 10s).
+   inject_two_glitches(600'000'000LL);
+   check(phase.cushion()==2*p);
+   for(unsigned i=0;i<30;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto copy_age=std::min(lead,p);
+    const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-lead};
+    const auto step=phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&head,true,starved,divisor);
+    check(step<=0 && -step<=p/2);
+    if(step<0) {
+     clock.advance(-step,now);
+     lead+=-step;
+     total_advance+=-step;
+    }
+   }
+   check(lead>=base_target+2*p-p/4 && lead<=base_target+2*p);
+   // Post-freeze rebuild: simulate a freeze (starved/idle) draining lead from 2P
+   // back down to base_target + p/4; cushion must rebuild lead back to 2P instead
+   // of staying permanently locked out (pid18808 regression).
+   {
+    now+=divisor*p;delivered+=divisor;++starved;
+    lead=base_target+p/4;
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-500'000,entered,-1,entered-500'000,entered-500'000};
+    check(phase.observe(now,p,divisor,1,500'000,delivered,0,0,false,&head,true,starved,1)==0);
+    std::int64_t rebuilt=0;
+    for(unsigned i=0;i<40;++i) {
+     now+=divisor*p;delivered+=divisor;
+     const auto ent=now-p/4;
+     const auto copy_age=std::min(lead,p);
+     const xrfg::IndependentPairHead h{ent,ent-copy_age,ent,-1,ent-copy_age,ent-lead};
+     const auto step=phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&h,true,starved,divisor);
+     check(step<=0 && -step<=p/2);
+     if(step<0){clock.advance(-step,now);lead+=-step;rebuilt+=-step;}
+    }
+    check(rebuilt>=p && lead>=base_target+2*p-p/4 && lead<=base_target+2*p);
+   }
+   // Consecutive starved-streak rebuild (pid7416 t=63.6s quirk): if a freeze
+   // pins headAge near 0.1ms so every frame starves without replaying, cushion
+   // must still advance out of the rut after 3 starved ticks.
+   {
+    lead=110'000;
+    std::int64_t streak_advance=0;
+    for(unsigned i=0;i<6;++i) {
+     now+=divisor*p;delivered+=divisor;++starved;
+     const auto ent=now-p/4;
+     const xrfg::IndependentPairHead h{ent,ent-lead,ent,-1,ent-lead,ent-lead};
+     const auto step=phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&h,true,starved,1);
+     if(step<0){clock.advance(-step,now);lead+=-step;streak_advance+=-step;}
+    }
+    check(streak_advance>=p/2 && lead>p/2);
+    // Finish rebuilding to 2P normally now that frames no longer starve.
+    for(unsigned i=0;i<40;++i) {
+     now+=divisor*p;delivered+=divisor;
+     const auto ent=now-p/4;
+     const auto copy_age=std::min(lead,p);
+     const xrfg::IndependentPairHead h{ent,ent-copy_age,ent,-1,ent-copy_age,ent-lead};
+     const auto step=phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&h,true,starved,divisor);
+     if(step<0){clock.advance(-step,now);lead+=-step;}
+    }
+    check(lead>=base_target+2*p-p/4 && lead<=base_target+2*p);
+   }
+   // Spikes dipping into the 2P tier (< base_target + p) hold 2P over 25s.
+   for(unsigned i=0;i<static_cast<unsigned>(25'000'000'000LL/(divisor*p));++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto sample_age=(i%100==50)?(base_target+p-2'000'000):lead;
+    const auto copy_age=std::min(sample_age,p);
+    const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-sample_age};
+    check(phase.observe(now,p,divisor,1,sample_age,delivered,0,0,false,&head,true,starved,2)==0);
+    check(phase.cushion()==2*p);
+   }
+   // Anchor clean_since_ with one final 2P dip, then verify asymmetric decay:
+   // 2P -> 1P after 6s, 1P -> 0 after another 10s, trimming lead back to base_target.
+   {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto dip_age=base_target+p-2'000'000;
+    const auto copy_age=std::min(dip_age,p);
+    const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-dip_age};
+    check(phase.observe(now,p,divisor,1,dip_age,delivered,0,0,false,&head,true,starved,2)==0);
+    check(phase.cushion()==2*p);
+   }
+   const auto clean_start=now;
+   std::int64_t t_1p=0,t_0=0;
+   for(unsigned i=0;i<static_cast<unsigned>(20'000'000'000LL/(divisor*p));++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto copy_age=std::min(lead,p);
+    const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-lead};
+    const auto step=phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&head,true,starved,1);
+    if(!t_1p && phase.cushion()==p)t_1p=now-clean_start;
+    if(!t_0 && phase.cushion()==0)t_0=now-clean_start;
+    if(step>0)lead-=step;
+   }
+   check(t_1p>=6'000'000'000LL && t_1p<=6'500'000'000LL);
+   check(t_0-t_1p>=10'000'000'000LL && t_0-t_1p<=10'500'000'000LL);
+   check(phase.cushion()==0 && lead<=base_target+p/4);
+  }
+  // 4. Hard cap: cushion never exceeds 2P, respects 4s escalation cooldown, and
+  //    cumulative advance never loops even if observed age refuses to rise.
+  {
+   xrfg::IndependentSourcePhase phase;
+   auto now=base;
+   std::uint64_t delivered=0,starved=0;
+   for(unsigned i=0;i<static_cast<unsigned>(1'500'000'000LL/(divisor*p));++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-base_target,entered,-1,entered-base_target,entered-base_target};
+    phase.observe(now,p,divisor,1,base_target,delivered,0,0,false,&head,true,starved,1);
+   }
+   const auto inject_pair=[&]() {
+    for(unsigned s=0;s<2;++s) {
+     if(s>0) {
+      for(unsigned k=0;k<static_cast<unsigned>(600'000'000LL/(divisor*p)+1);++k) {
+       now+=divisor*p;delivered+=divisor;
+       const auto entered=now-p/4;
+       const xrfg::IndependentPairHead head{entered,entered-base_target,entered,-1,entered-base_target,entered-base_target};
+       phase.observe(now,p,divisor,1,base_target,delivered,0,0,false,&head,true,starved,1);
+      }
+     }
+     now+=divisor*p;delivered+=divisor;++starved;
+     const auto entered=now-p/4;
+     const xrfg::IndependentPairHead head{entered,entered-500'000,entered,-1,entered-500'000,entered-500'000};
+     phase.observe(now,p,divisor,1,500'000,delivered,0,0,false,&head,true,starved,1);
+    }
+   };
+   // Immediate pair arms 1P; another pair 2s later (inside 4s cooldown) must NOT jump to 2P.
+   inject_pair();
+   check(phase.cushion()==p);
+   for(unsigned i=0;i<static_cast<unsigned>(2'000'000'000LL/(divisor*p));++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-base_target,entered,-1,entered-base_target,entered-base_target};
+    phase.observe(now,p,divisor,1,base_target,delivered,0,0,false,&head,true,starved,1);
+   }
+   inject_pair();
+   check(phase.cushion()==p);
+   // Past 4s cooldown, repeated pairs escalate to 2P and hard-cap at 2P.
+   for(unsigned burst=0;burst<3;++burst) {
+    for(unsigned i=0;i<static_cast<unsigned>(4'500'000'000LL/(divisor*p));++i) {
+     now+=divisor*p;delivered+=divisor;
+     const auto entered=now-p/4;
+     const xrfg::IndependentPairHead head{entered,entered-base_target,entered,-1,entered-base_target,entered-base_target};
+     phase.observe(now,p,divisor,1,base_target,delivered,0,0,false,&head,true,starved,1);
+    }
+    inject_pair();
+   }
+   check(phase.cushion()==2*p);
+   std::int64_t stuck_advance=0;
+   for(unsigned i=0;i<180;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-base_target,entered,-1,entered-base_target,entered-base_target};
+    const auto step=phase.observe(now,p,divisor,1,base_target,delivered,0,0,false,&head,true,starved,1);
+    if(step<0)stuck_advance+=-step;
+   }
+   check(stuck_advance<=p);
+   // Even after another starved tick, stuck-age latch prevents looping while age stays flat.
+   now+=divisor*p;delivered+=divisor;++starved;
+   {
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-500'000,entered,-1,entered-500'000,entered-500'000};
+    phase.observe(now,p,divisor,1,500'000,delivered,0,0,false,&head,true,starved,1);
+   }
+   for(unsigned i=0;i<60;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-base_target,entered,-1,entered-base_target,entered-base_target};
+    check(phase.observe(now,p,divisor,1,base_target,delivered,0,0,false,&head,true,starved,1)==0);
+   }
+  }
+  // 5. IndependentSourceClock::advance pulls next_ earlier and never moves it
+  //    later when floor > next_ (slow-game safety).
+  {
+   xrfg::IndependentSourceClock clock;
+   const auto t0=clock.claim(base,p,divisor);
+   check(t0==base);
+   clock.advance(p/2,base);
+   const auto t1=clock.claim(base+p,p,divisor);
+   check(t1==base+divisor*p-p/2);
+   clock.advance(p/2,t1+divisor*p*2);
+   const auto t2=clock.claim(t1+p,p,divisor);
+   check(t2==t1+divisor*p);
+  }
+ }
+ std::puts("DYNAMIC_JITTER_CUSHION 72/90/120Hz: 500ms glitch debounce, startup/pause veto, 1P->2P escalation & 4s cooldown, post-freeze rebuild, stuck-age latch, +P/2 cushioned trim band, 2P->1P->0 decay PASS");
+}
+
 int main(){
  physical_clock_lock_tests();
+ wait_boundary_phase_lock_tests();
  physical_replay_cutoff_tests();
+ dynamic_jitter_cushion_tests();
  spacing_replay_tests();
  osr_binding_reserve_tests();
  osr_binding_source_phase_tests();
@@ -295,7 +739,24 @@ int main(){
   auto late=clock.claim(previous+p*factor*5+123,p,factor);
   check(late==previous+p*factor*5+123);
   check(clock.claim(late+1,p,factor)==late+p*factor);
+  // Repeated unwaited claims (e.g. if a caller skipped sleeping) must never
+  // let next_ drift seconds ahead of wall-clock now.
+  for(int i=0;i<500;++i){const auto at=clock.claim(late,p,factor);check(at>=late && at<=late+p*factor*2);}
   clock.reset();check(clock.claim(late,p,1)==late);
+ }
+ {
+  // 11ns period rounding jitter (11,111,100 <-> 11,111,111) must not reset phase,
+  // and stepping 4X -> 3X must re-anchor smoothly instead of emitting a zero-wait burst.
+  xrfg::IndependentSourceClock clock;
+  const long long t0=clock.claim(1'000'000'000LL,11'111'111LL,3);
+  const long long t1=clock.claim(t0+14'000'000LL,11'111'100LL,3);
+  check(t1==t0+33'333'333LL);
+  const long long t2=clock.claim(t1+14'000'000LL,11'111'111LL,3);
+  check(t2==t1+33'333'300LL);
+  xrfg::IndependentSourceClock trans;
+  const long long a0=trans.claim(1'000'000'000LL,11'111'111LL,4);
+  const long long a1=trans.claim(a0+14'000'000LL,11'111'111LL,3);
+  check(a1==a0+33'333'333LL);
  }
  const long long p=11'111'111,base=1'000'000'000;
  check(xrfg::independent_first_deadline(base,p,base)==base+p);
